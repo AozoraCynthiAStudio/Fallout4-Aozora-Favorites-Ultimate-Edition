@@ -7,6 +7,7 @@
 #include <iterator>
 #include <string>
 #include <utility>
+#include <unordered_map>
 
 #include "RE/Fallout.h"
 #include "RE/H/HUDMenuUtils.h"
@@ -20,7 +21,8 @@ namespace Aozora::SWF
             "Chat", "Snack", "Mechanic", "Explorer", "Groom" };
 
         thread_local unsigned settingsReadDepth = 0;
-        thread_local std::string settingsReadImage;
+        using SettingsMap = std::unordered_map<std::string, std::string>;
+        thread_local SettingsMap settingsValues;
 
         std::string ReadSettingsImage()
         {
@@ -38,36 +40,36 @@ namespace Aozora::SWF
             return value.substr(left, right - left + 1);
         }
 
-        bool ReadSectionValue(std::string_view sectionName, std::string_view keyName,
-            std::string& valueOut)
+        SettingsMap ParseSettings()
         {
-            std::istringstream file(settingsReadDepth ? settingsReadImage : ReadSettingsImage());
-            std::string section;
-            std::string line;
+            SettingsMap values;
+            std::istringstream file(ReadSettingsImage());
+            std::string line, section;
             while (std::getline(file, line)) {
-                const auto comment = line.find(';');
-                if (comment != std::string::npos) {
-                    line.resize(comment);
-                }
+                if (auto pos = line.find(';'); pos != std::string::npos) line.resize(pos);
                 line = Trim(std::move(line));
-                if (line.empty()) {
-                    continue;
-                }
+                if (line.empty()) continue;
                 if (line.front() == '[' && line.back() == ']') {
                     section = Trim(line.substr(1, line.size() - 2));
                     continue;
                 }
-                if (section != sectionName) {
-                    continue;
-                }
-                const auto equals = line.find('=');
-                if (equals == std::string::npos || Trim(line.substr(0, equals)) != keyName) {
-                    continue;
-                }
-                valueOut = Trim(line.substr(equals + 1));
-                return true;
+                const auto pos = line.find('=');
+                if (pos == std::string::npos) continue;
+                values.try_emplace(section + '\n' + Trim(line.substr(0, pos)), Trim(line.substr(pos + 1)));
             }
-            return false;
+            return values;
+        }
+
+        bool ReadSectionValue(std::string_view sectionName, std::string_view keyName,
+            std::string& valueOut)
+        {
+            const auto lookup = [&](const SettingsMap& values) {
+                const auto it = values.find(std::string(sectionName) + '\n' + std::string(keyName));
+                if (it == values.end()) return false;
+                valueOut = it->second;
+                return true;
+            };
+            return settingsReadDepth ? lookup(settingsValues) : lookup(ParseSettings());
         }
 
         int ReadIntSetting(std::string_view key, int fallback, int min, int max)
@@ -408,7 +410,7 @@ namespace Aozora::SWF
     ScopedSettingsRead::ScopedSettingsRead()
     {
         if (settingsReadDepth == 0) {
-            settingsReadImage = ReadSettingsImage();
+            settingsValues = ParseSettings();
         }
         ++settingsReadDepth;
     }
@@ -416,7 +418,7 @@ namespace Aozora::SWF
     ScopedSettingsRead::~ScopedSettingsRead()
     {
         if (--settingsReadDepth == 0) {
-            settingsReadImage.clear();
+            settingsValues.clear();
         }
     }
 
@@ -453,7 +455,7 @@ namespace Aozora::SWF
             return LogLevel::Info;
         }
 
-        if (startsWith("ALCH_ACTION_CALLER") || startsWith("ALCH_ACTION_CALLSTACK") ||
+        if (startsWith("FUSION_ROW") || startsWith("FUSION_ICON") || startsWith("ALCH_ACTION_CALLER") || startsWith("ALCH_ACTION_CALLSTACK") ||
             startsWith("ALCH_ACTION_PIPELINE") || startsWith("ALCH_DRINK_POTION") ||
             startsWith("ALCH_NATIVE_USE_TRACE") || startsWith("ALCH_EQUIP_OBJECT") ||
             startsWith("WEAPON_ACTION") || startsWith("weapon ") ||
@@ -469,8 +471,7 @@ namespace Aozora::SWF
             startsWith("PLAYER_INPUT_CAPTURED") || startsWith("INPUT_") ||
             startsWith("NATIVE_") || startsWith("VANILLA_") ||
             startsWith("ICON_LIBRARY") || startsWith("ICON_CLASS") ||
-            startsWith("ALCH_ACTION_TRACE") || startsWith("DPAD_CONTEXT") ||
-            startsWith("MENU_PROFILE")) {
+            startsWith("ALCH_ACTION_TRACE") || startsWith("DPAD_CONTEXT")) {
             return LogLevel::Debug;
         }
         return LogLevel::Info;
@@ -479,6 +480,7 @@ namespace Aozora::SWF
     int ReadAllSortMode() { return ReadIntSetting("iAllSortMode", 0, 0, 1); }
     int ReadIconMode() { return ReadIntSetting("iIconMode", 2, 0, 2); }
     bool ReadShowItemInnerName() { return ReadIntSetting("bShowItemInnerName", 0, 0, 1) != 0; }
+    bool ReadShowUpdateNotifications() { return ReadIntSetting("bShowUpdateNotifications", 0, 0, 1) != 0; }
     bool ReadMascotEnabled() { return ReadIntSetting("bMascotEnabled", 1, 0, 1) != 0; }
 
     ThemeSettings ReadThemeSettings()

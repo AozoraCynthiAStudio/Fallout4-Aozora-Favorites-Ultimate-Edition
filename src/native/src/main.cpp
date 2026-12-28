@@ -112,21 +112,13 @@ namespace
             Aozora::SWF::FavoritesMenu::InstallFavoritesInputHook();
             Aozora::SWF::InstallAlchemyActionTraceHook();
             Aozora::SWF::InstallAlchemyEquipTraceHook();
-            Aozora::SWF::RegisterFavoriteChangeSink();
-        }
-        if (a_message->type == F4SE::MessagingInterface::kPostLoadGame) {
-            if (auto* tasks = F4SE::GetTaskInterface()) {
-                tasks->AddTask([] { Aozora::SWF::ClearVanillaFavorites(); });
-            } else {
-                Aozora::SWF::ClearVanillaFavorites();
-            }
         }
     }
 }
 
 AOZORA_SWF_EXPORT F4SE::PluginVersionData F4SEPlugin_Version = []() noexcept {
     F4SE::PluginVersionData version{};
-    version.PluginVersion({ 2, 1, 0, 0 });
+    version.PluginVersion({ 1, 1, 0, 0 });
     version.PluginName("AozoraFavoritesSWF");
     version.AuthorName("Aozora");
     version.UsesAddressLibrary(true);
@@ -150,7 +142,7 @@ AOZORA_SWF_EXPORT bool F4SEAPI F4SEPlugin_Query(
     }
     a_info->infoVersion = F4SE::PluginInfo::kVersion;
     a_info->name = "AozoraFavoritesSWF";
-    a_info->version = 1;
+    a_info->version = F4SEPlugin_Version.GetPluginVersion().pack();
     const auto runtime = a_interface->RuntimeVersion();
     return !a_interface->IsEditor() &&
         (runtime == F4SE::RUNTIME_1_10_163 ||
@@ -163,7 +155,7 @@ F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_interface)
         .trampoline = true,
         .trampolineSize = 128
     });
-    Aozora::SWF::FavoritesMenu::WriteLog("PLUGIN_LOAD build=skyui_like_v1n release=1.0.5 input-diagnostics=1 dpad-routing=2mode-v7-press-reset hud-gate=input-context-v1");
+    Aozora::SWF::FavoritesMenu::WriteLog("PLUGIN_LOAD release=1.1.0 standalone");
     if (auto* messaging = F4SE::GetMessagingInterface()) {
         messaging->RegisterListener(MessageHandler);
     }

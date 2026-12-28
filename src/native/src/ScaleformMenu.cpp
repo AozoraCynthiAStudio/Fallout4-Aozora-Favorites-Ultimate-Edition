@@ -1,3 +1,4 @@
+#include "Aozora/FusionIcons.h"
 #include "Aozora/ScaleformMenu.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_set>
+#include <unordered_map>
 
 #include "F4SE/F4SE.h"
 #include "Scaleform/G/GFx_ASMovieRootBase.h"
@@ -32,6 +34,8 @@
 #include "RE/P/PlayerControls.h"
 #include "RE/P/PlayerInputHandler.h"
 #include "RE/P/PipboyDataManager.h"
+#include "RE/P/PipboyArray.h"
+#include <cstring>
 #include "RE/P/PipboyPrimitiveValue.h"
 #include "RE/P/PipboyMenu.h"
 #include "RE/T/ThumbstickEvent.h"
@@ -40,10 +44,13 @@
 #include "RE/U/UI_MENU_FLAGS.h"
 #include "RE/U/UI_MESSAGE_TYPE.h"
 #include "Aozora/Settings.h"
+#include "Aozora/ShortcutModifiers.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "RE/U/UIUtils.h"
 #include <windows.h>
+#pragma comment(lib, "User32.lib")
 
 namespace Aozora::SWF
 {
@@ -53,7 +60,6 @@ namespace Aozora::SWF
         using PipboyButtonEvent_t = void (*)(RE::BSInputEventUser*, const RE::ButtonEvent*);
         PipboyButtonEvent_t g_originalPipboyButtonEvent{ nullptr };
         bool g_pipboyHookInstalled{ false };
-        std::atomic_bool g_pipboyFavoriteRetryPending{ false };
         FavoritesMenu* g_menu{ nullptr };
         std::uint64_t g_menuSessionCounter{ 0 };
         std::uint32_t g_lastCategoryIndex{ 0 };
@@ -63,8 +69,8 @@ namespace Aozora::SWF
         std::atomic_bool g_menuInputRegistered{ false };
         std::atomic_bool g_playerInputRegistered{ false };
         std::atomic_bool g_closeQueued{ false };
+        std::atomic_uint64_t actionRevision{0};
         std::atomic_bool g_customOpenRequested{ false };
-        std::atomic_bool g_pipboyQuickkeyHintShown{ false };
         bool g_vanillaMenuSinkRegistered{ false };
         constexpr std::array<std::string_view, 5> MASCOT_SERIES_NAMES{
             "Chat", "Snack", "Mechanic", "Explorer", "Groom" };
@@ -138,6 +144,14 @@ namespace Aozora::SWF
         std::uint32_t HotkeySlotForCode(RE::BS_BUTTON_CODE a_code);
         bool IsDPadDirection(const RE::InputEvent* a_event);
 
+        ShortcutModifiers g_shortcutModifiers;
+
+        bool ModifiedShortcut(const RE::ButtonEvent* button)
+        {
+            return button && button->device == RE::INPUT_DEVICE::kKeyboard &&
+                g_shortcutModifiers.Modified(button->idCode);
+        }
+
         bool IsPipboyOpen()
         {
             auto* ui = RE::UI::GetSingleton();
@@ -151,8 +165,13 @@ namespace Aozora::SWF
                 return false;
             }
             auto pipboy = ui->GetMenu<RE::PipboyMenu>();
-            return pipboy && pipboy->inventoryMenuObj.menuObj &&
-                pipboy->inventoryMenuObj.menuObj->IsObject();
+            if (!pipboy || !pipboy->inventoryMenuObj.menuObj ||
+                !pipboy->inventoryMenuObj.menuObj->IsObject() ||
+                ui->GetMenuOpen(RE::BSFixedString("Console")) ||
+                ui->GetMenuOpen(RE::BSFixedString("MessageBoxMenu"))) return false;
+            Scaleform::GFx::Value visible;
+            return !pipboy->inventoryMenuObj.menuObj->GetMember("visible", &visible) ||
+                !visible.IsBoolean() || visible.GetBoolean();
         }
 
         bool GfxValueToUInt(const Scaleform::GFx::Value& a_value, std::uint32_t& a_result)
@@ -282,94 +301,269 @@ namespace Aozora::SWF
             return false;
         }
 
-        bool SelectedPipboyInventorySelection(
-            std::uint32_t& a_formID,
-            std::uint32_t& a_stackID)
+        // Read the displayed list, not a presumed index into the unfiltered inventory.
+        using RowValue = Scaleform::GFx::Value;
+        bool ReadLiveRow(const Scaleform::GFx::Value& list, std::uint32_t index,
+            std::uint32_t& form, std::uint32_t& stack, std::string& label, std::uint32_t* node, std::uint32_t* count)
         {
-            a_formID = 0;
-            a_stackID = 0xFFFFFFFFu;
-            auto* ui = RE::UI::GetSingleton();
-            if (!ui || !ui->GetMenuOpen<RE::PipboyMenu>()) {
-                Log("PIPBOY_SELECTION failed=menu-not-open");
-                return false;
-            }
-            auto pipboy = ui->GetMenu<RE::PipboyMenu>();
-            if (!pipboy || !pipboy->inventoryMenuObj.menuObj ||
-                !pipboy->inventoryMenuObj.menuObj->IsObject()) {
-                Log("PIPBOY_SELECTION failed=inventory-scaleform-object");
-                return false;
-            }
-
-            const Scaleform::GFx::Value* rootList = pipboy->inventoryMenuObj.menuObj;
-            const Scaleform::GFx::Value* listObject = pipboy->inventoryMenuObj.menuObj;
-            Scaleform::GFx::Value nestedList;
-            for (const auto* memberName : {
-                     "List_mc", "ItemList_mc", "itemList", "itemlist", "InventoryList_mc", "InventoryList" }) {
-                if (listObject->GetMember(memberName, &nestedList) && nestedList.IsObject()) {
-                    listObject = std::addressof(nestedList);
-                    break;
-                }
-            }
-
-            Scaleform::GFx::Value selectedEntry;
-            if (listObject->GetMember("selectedEntry", &selectedEntry)) {
-                a_formID = FormIDFromGfxEntry(selectedEntry);
-                StackIDFromGfxEntry(selectedEntry, a_stackID);
-            }
-
-            std::uint32_t selectedIndex = 0;
-            bool hasSelectedIndex = SelectedIndexFromGfxObject(*listObject, selectedIndex);
-            if (!hasSelectedIndex && listObject != rootList) {
-                hasSelectedIndex = SelectedIndexFromGfxObject(*rootList, selectedIndex);
-            }
-            if (a_formID == 0 && hasSelectedIndex) {
-                const std::array<Scaleform::GFx::Value*, 2> dataObjects{
-                    pipboy->inventoryMenuObj.dataObj, std::addressof(pipboy->dataObj) };
-                for (const auto* dataObject : dataObjects) {
-                    if (!dataObject || !dataObject->IsObject()) {
-                        continue;
-                    }
-                    for (const auto* memberName : { "_InvSelectedItems", "InvSelectedItems" }) {
-                        Scaleform::GFx::Value items;
-                        if (!dataObject->GetMember(memberName, &items) || !items.IsArray() ||
-                            selectedIndex >= items.GetArraySize()) {
-                            continue;
-                        }
-                        if (items.GetElement(selectedIndex, &selectedEntry)) {
-                            a_formID = FormIDFromGfxEntry(selectedEntry);
-                            StackIDFromGfxEntry(selectedEntry, a_stackID);
-                            break;
+            using Value = Scaleform::GFx::Value;
+            if (!list.IsObject()) return false;
+            std::uint32_t current = 0;
+            const bool indexed = SelectedIndexFromGfxObject(list, current);
+            if (indexed && index != 0xFFFFFFFFu && current != index) return false;
+            auto read = [&](const Value& entry) {
+                if (!entry.IsObject()) return false;
+                const auto id = FormIDFromGfxEntry(entry);
+                std::string text;
+                auto readText = [&](const Value& obj) {
+                    for (const auto* key : { "text", "displayName", "itemName", "name" }) {
+                        Value field;
+                        if (obj.GetMember(key, &field) && field.IsString() && field.GetString() &&
+                            *field.GetString()) {
+                            text = field.GetString();
+                            return;
                         }
                     }
-                    if (a_formID != 0) {
-                        break;
+                };
+                readText(entry);
+                if (text.empty()) {
+                    for (const auto* key : { "data", "item", "entry", "itemData" }) {
+                        Value inner;
+                        if (entry.GetMember(key, &inner) && inner.IsObject()) readText(inner);
+                        if (!text.empty()) break;
                     }
                 }
+                if (!id && text.empty()) return false;
+                form = id;
+                if (node) {
+                    Value value;
+                    if (entry.GetMember("nodeID", &value)) GfxValueToUInt(value, *node);
+                }
+                if (count) {
+                    Value value;
+                    if (entry.GetMember("count", &value)) GfxValueToUInt(value, *count);
+                }
+                StackIDFromGfxEntry(entry, stack);
+                label = std::move(text);
+                return true;
+            };
+            for (const auto* key : { "selectedEntry", "selectedItem", "SelectedEntry" }) {
+                Value entry;
+                if (list.GetMember(key, &entry) && read(entry)) return true;
             }
-            if (a_formID == 0) {
-                Log("PIPBOY_SELECTION failed=form-not-found");
-                return false;
+            if (indexed) {
+                for (const auto* key : { "entryList", "entries", "dataProvider", "_entryList" }) {
+                    Value rows, entry;
+                    if (list.GetMember(key, &rows) && rows.IsArray() && current < rows.GetArraySize() &&
+                        rows.GetElement(current, &entry) && read(entry)) return true;
+                }
             }
-            Log("PIPBOY_SELECTION form=" + std::to_string(a_formID) +
-                " stack=" + (a_stackID == 0xFFFFFFFFu ? std::string("unknown") :
-                    std::to_string(a_stackID)));
-            return true;
+            return false;
         }
 
-        void QueuePipboyInventoryRefresh()
+        // Selection and rendering must agree on the same list. Some builds expose
+        // selectedEntry directly on the page instead of a child named List_mc.
+        bool SelectedPipboyInventorySelection(std::uint32_t index, std::uint32_t& form,
+            std::uint32_t& stack, std::string& label, RowValue* owner = nullptr, std::uint32_t* node = nullptr, std::uint32_t* count = nullptr)
         {
-            auto refresh = [] {
-                if (auto* queue = RE::UIMessageQueue::GetSingleton()) {
-                    queue->AddMessage(RE::BSFixedString("PipboyMenu"),
-                        RE::UI_MESSAGE_TYPE::kInventoryUpdate);
-                    Log("PIPBOY_REFRESH inventory-update");
+            auto* ui = RE::UI::GetSingleton();
+            auto pipboy = ui ? ui->GetMenu<RE::PipboyMenu>() : nullptr;
+            if (!pipboy || !IsPipboyInventoryContext()) return false;
+            auto tryList = [&](const RowValue& list, const char* root, const char* member) {
+                if (!ReadLiveRow(list, index, form, stack, label, node, count)) return false;
+                if (owner) {
+                    *owner = list;
+                    static std::string lastPath;
+                    auto path = std::string(root) + "." + member +
+                        " display=" + std::to_string(list.IsDisplayObject());
+                    if (path != lastPath) {
+                        Log("PIP_BADGE source=" + path);
+                        lastPath = path;
+                    }
                 }
+                return true;
             };
-            if (auto* tasks = F4SE::GetTaskInterface()) {
-                tasks->AddUITask(std::move(refresh));
-            } else {
-                refresh();
+            auto pageRow = [&](const RowValue& page, const char* root) {
+                if (!page.IsObject()) return false;
+                for (const auto* name : { "List_mc", "ItemList_mc", "itemList", "itemlist",
+                        "InventoryList_mc", "InventoryList", "InvList", "scrollList", "List" }) {
+                    RowValue list;
+                    if (page.GetMember(name, &list) && tryList(list, root, name)) return true;
+                }
+                return tryList(page, root, "self");
+            };
+            RowValue page;
+            if (pipboy->menuObj.IsObject() && pipboy->menuObj.GetMember("CurrentPage", &page) &&
+                pageRow(page, "CurrentPage")) return true;
+            return pageRow(*pipboy->inventoryMenuObj.menuObj, "Inventory");
+        }
+
+        bool SelectedPipboyInventoryIndex(std::uint32_t& a_selectedIndex);
+
+        // UI task only. Do not retain Scaleform objects across page or menu changes.
+        std::atomic_uint32_t markerGeneration{0};
+        std::atomic_bool markerPending{false};
+        std::atomic_bool markerDirty{false};
+        std::vector<PipboyMarker> markerRows;
+
+        bool ReadRowNumber(RE::PipboyValue* value, std::uint32_t& number);
+        std::uint64_t RowKey(std::uint32_t form, std::uint32_t index)
+        {
+            return (static_cast<std::uint64_t>(form) << 32) | index;
+        }
+
+        struct MarkerLink { std::uint32_t count, node; };
+        using MarkerMap = std::unordered_map<std::uint64_t, MarkerLink>;
+
+        MarkerMap MarkerNodes()
+        {
+            MarkerMap links;
+            auto* manager = RE::PipboyDataManager::GetSingleton();
+            if (!manager) return links;
+            for (const auto& record : markerRows)
+                links.emplace(RowKey(record.formID, record.stackIndex), MarkerLink{record.count, 0});
+            if (links.empty()) return links;
+            for (auto* row : manager->inventoryData.sortedItems) {
+                if (!row) continue;
+                auto get = [&](const char* name) {
+                    return row->GetMember<RE::PipboyValue*>(RE::BSFixedString(name));
+                };
+                std::uint32_t form = 0, index = 0, count = 0;
+                if (!ReadRowNumber(get("formID"), form)) continue;
+                auto* raw = get("StackID");
+                if (!raw || raw->GetType() != RE::PipboyValue::kArray) continue;
+                const auto& ids = static_cast<RE::PipboyArray*>(raw)->elements;
+                if (!ReadRowNumber(get("count"), count)) continue;
+                for (auto* value : ids) {
+                    if (!ReadRowNumber(value, index)) continue;
+                    const auto link = links.find(RowKey(form, index));
+                    if (link == links.end() || count != link->second.count) continue;
+                    auto& target = link->second;
+                    if (target.node) target = {0, 0};
+                    else target.node = row->m_id;
+                }
             }
+            return links;
+        }
+
+        class BadgeFocusLog final : public Scaleform::GFx::FunctionHandler
+        {
+        public:
+            void Call(const Params& args) override
+            {
+                if (!args.args || !args.argCount || !args.args[0].IsString() || !args.args[0].GetString()) return;
+                const auto line = std::string_view(args.args[0].GetString()).substr(0, 300);
+                Log("PIP_FOCUS " + std::string(line));
+            }
+        };
+
+        void PaintPipboyMarkers(bool rebuild)
+        {
+            auto* ui = RE::UI::GetSingleton();
+            auto pipboy = ui ? ui->GetMenu<RE::PipboyMenu>() : nullptr;
+            if (!pipboy || !pipboy->uiMovie || !pipboy->uiMovie->asMovieRoot ||
+                !pipboy->inventoryMenuObj.menuObj || !pipboy->inventoryMenuObj.menuObj->IsDisplayObject()) {
+                if (rebuild) markerDirty = true;
+                return;
+            }
+            auto& page = *pipboy->inventoryMenuObj.menuObj;
+            auto* movie = pipboy->uiMovie.get();
+            RowValue host, name;
+            movie->asMovieRoot->CreateString(&name, "AozoraPipboyMarkerLayer");
+            if (!page.Invoke("getChildByName", &host, &name, 1)) {
+                Log("PIP_BADGE failed=page");
+                return;
+            }
+            const bool mount = !host.IsDisplayObject();
+            if (rebuild || mount) markerRows = PipboyMarkers();
+            if (mount && markerRows.empty()) return;
+            if (mount) {
+                RowValue loader, request, url;
+                movie->CreateObject(&host, "flash.display.MovieClip");
+                movie->CreateObject(&loader, "flash.display.Loader");
+                movie->asMovieRoot->CreateString(&url, "AozoraPipboyMarks.swf");
+                movie->CreateObject(&request, "flash.net.URLRequest", &url, 1);
+                if (!host.IsDisplayObject() || !loader.IsDisplayObject() || !request.IsObject()) {
+                    Log("PIP_BADGE failed=objects");
+                    return;
+                }
+                host.SetMember("name", name);
+                host.SetMember("mouseEnabled", RowValue(false));
+                host.SetMember("mouseChildren", RowValue(false));
+                RowValue callback;
+                auto* logger = new BadgeFocusLog();
+                movie->CreateFunction(&callback, logger, nullptr);
+                host.SetMember("aozoraTraceFocus", callback);
+                logger->Release();
+                if (!host.Invoke("addChild", nullptr, &loader, 1) ||
+                    !page.Invoke("addChild", nullptr, &host, 1) ||
+                    !loader.Invoke("load", nullptr, &request, 1)) {
+                    Log("PIP_BADGE failed=load");
+                    return;
+                }
+            }
+            if (pipboy->menuObj.IsObject()) host.SetMember("aozoraRoot", pipboy->menuObj);
+            // The reference belongs to this movie only. Never cache it in native state.
+            RowValue owner;
+            std::uint32_t index = 0xFFFFFFFFu, form = 0, stack = 0xFFFFFFFFu;
+            std::string selectedLabel;
+            if (SelectedPipboyInventoryIndex(index) &&
+                SelectedPipboyInventorySelection(index, form, stack, selectedLabel, &owner)) {
+                host.SetMember("aozoraList", owner);
+            } else {
+                host.SetMember("aozoraList", RowValue());
+            }
+            // A menu can first mount before its list exists. Relink once selection is available.
+            RowValue ready;
+            const bool wasReady = host.GetMember("aozoraReady", &ready) && ready.IsBoolean() && ready.GetBoolean();
+            const bool listReady = owner.IsObject();
+            host.SetMember("aozoraReady", RowValue(listReady));
+            if (mount || rebuild || (!wasReady && listReady)) {
+                if (!mount && !rebuild) markerRows = PipboyMarkers();
+                RowValue rows;
+                movie->CreateArray(&rows);
+                const auto links = MarkerNodes();
+                std::size_t linked = 0;
+                for (const auto& marker : markerRows) {
+                    RowValue row, label;
+                    movie->CreateObject(&row);
+                    movie->asMovieRoot->CreateString(&label, marker.label.c_str());
+                    row.SetMember("label", label);
+                    row.SetMember("form", RowValue(marker.formID));
+                    row.SetMember("slot", RowValue(marker.slot));
+                    const auto it = links.find(RowKey(marker.formID, marker.stackIndex));
+                    const auto node = it == links.end() ? 0u : it->second.node;
+                    if (node) ++linked;
+                    row.SetMember("node", RowValue(node));
+                    row.SetMember("qty", RowValue(marker.count));
+                    row.SetMember("unique", RowValue(marker.uniqueLabelCount));
+                    rows.PushBack(row);
+                }
+                const bool sent = host.SetMember("aozoraRows", rows);
+                Log("PIP_BADGE mount=" + std::to_string(mount) + " sent=" + std::to_string(sent) +
+                    " records=" + std::to_string(markerRows.size()) + " linked=" + std::to_string(linked));
+            }
+            RowValue status;
+            if (host.GetMember("aozoraStatus", &status) && status.IsString() && status.GetString()) {
+                static std::string last;
+                if (last != status.GetString()) {
+                    last = status.GetString();
+                    Log("PIP_BADGE state=" + last);
+                }
+            }
+        }
+
+        void QueuePipboyMarkers(bool rebuild)
+        {
+            if (rebuild) markerDirty = true;
+            auto* tasks = F4SE::GetTaskInterface();
+            if (!tasks || markerPending.exchange(true)) return;
+            const auto generation = markerGeneration.load();
+            tasks->AddUITask([generation] {
+                if (generation != markerGeneration.load()) return;
+                markerPending = false;
+                PaintPipboyMarkers(markerDirty.exchange(false));
+            });
         }
 
         bool PipboySelectedIndexFromRoot(
@@ -429,6 +623,7 @@ namespace Aozora::SWF
                 return false;
             }
 
+            if (PipboySelectedIndexFromRoot(&pipboy->menuObj, a_selectedIndex)) return true;
             if (pipboy->menuObj.IsObject() &&
                 SelectedIndexFromGfxContainer(pipboy->menuObj, a_selectedIndex)) {
                 Log("PIPBOY_SELECTION index-source=pipboy-menu");
@@ -441,100 +636,81 @@ namespace Aozora::SWF
             return false;
         }
 
-        bool ReadPipboyUIntMember(
-            RE::PipboyObject* a_object,
-            std::uint32_t& a_value,
-            std::initializer_list<const char*> a_names)
+        // Test 8 confirmed that formID is signed and StackID is an array.
+        // The sorted position can change when a UI filters, sorts or refreshes.
+        bool ReadRowNumber(RE::PipboyValue* value, std::uint32_t& number)
         {
-            if (!a_object) {
-                return false;
+            if (!value) return false;
+            const auto type = value->GetType();
+            if (type == RE::PipboyValue::kUint8 || type == RE::PipboyValue::kInt8) {
+                std::uint8_t byteValue{};
+                std::memcpy(&byteValue, reinterpret_cast<const std::byte*>(value) + sizeof(RE::PipboyValue), 1);
+                if (type == RE::PipboyValue::kInt8 && byteValue > 127) return false;
+                number = byteValue;
+                return true;
             }
-            for (const auto* name : a_names) {
-                if (!name) {
-                    continue;
-                }
-                auto* value = a_object->GetMember<RE::PipboyPrimitiveValue<std::uint32_t>*>(
-                    RE::BSFixedString(name));
-                if (value) {
-                    a_value = value->m_value;
-                    return true;
-                }
-            }
-            return false;
+            if (type != RE::PipboyValue::kInt32 && type != RE::PipboyValue::kUint32) return false;
+            static_assert(offsetof(RE::PipboyPrimitiveValue<std::uint32_t>, m_value) == sizeof(RE::PipboyValue));
+            std::memcpy(&number, reinterpret_cast<const std::byte*>(value) + sizeof(RE::PipboyValue), sizeof(number));
+            return true;
         }
 
-        bool NativePipboySelectionByIndex(
-            std::uint32_t a_selectedIndex,
-            std::uint32_t& a_formID,
-            std::uint32_t& a_stackID)
+        bool ResolveChoice(std::uint32_t index, PipboyChoice& choice)
         {
-            a_formID = 0;
-            a_stackID = 0xFFFFFFFFu;
-            auto* dataManager = RE::PipboyDataManager::GetSingleton();
-            if (!dataManager) {
-                Log("PIPBOY_SELECTION_NATIVE failed=data-manager");
+            std::uint32_t node = 0, hint = UINT32_MAX;
+            if (!SelectedPipboyInventorySelection(index, choice.form, hint, choice.label, nullptr, &node, &choice.count)) {
+                Log("PIP_NODE rejected=no-selected-entry");
                 return false;
             }
-
-            auto& inventory = dataManager->inventoryData;
-            if (a_selectedIndex >= inventory.sortedItems.size()) {
-                Log("PIPBOY_SELECTION_NATIVE failed=index-out-of-range index=" +
-                    std::to_string(a_selectedIndex) +
-                    " count=" + std::to_string(inventory.sortedItems.size()));
-                return false;
-            }
-            auto* selected = inventory.sortedItems[a_selectedIndex];
-            if (!selected) {
-                Log("PIPBOY_SELECTION_NATIVE failed=selected-object-null index=" +
-                    std::to_string(a_selectedIndex));
-                return false;
-            }
-
-            std::uint32_t candidate = 0;
-            if (!ReadPipboyUIntMember(selected, candidate,
-                    { "formID", "formId", "itemID", "itemId", "itemIndex", "id" }) ||
-                !RE::TESForm::GetFormByID(candidate)) {
-                Log("PIPBOY_SELECTION_NATIVE failed=form-not-found index=" +
-                    std::to_string(a_selectedIndex));
-                return false;
-            }
-            a_formID = candidate;
-
-            if (!ReadPipboyUIntMember(selected, a_stackID,
-                    { "stackID", "stackId", "stackIndex", "itemStackIndex" })) {
-                // A row without a stack field is safe only when the native
-                // inventory has a single stack for this form. Never guess a
-                // stack for split or differently-modded items.
-                auto* player = RE::PlayerCharacter::GetSingleton();
-                if (!player || !player->inventoryList) {
-                    Log("PIPBOY_SELECTION_NATIVE failed=inventory-list form=" +
-                        std::to_string(candidate));
-                    return false;
-                }
-                std::uint32_t stackCount = 0;
-                for (auto& item : player->inventoryList->data) {
-                    if (!item.object || item.object->GetFormID() != candidate) {
-                        continue;
+            auto* manager = RE::PipboyDataManager::GetSingleton();
+            bool found = false;
+            if (node && manager) for (auto* row : manager->inventoryData.sortedItems) {
+                if (!row || row->m_id != node) continue;
+                found = true;
+                auto get = [&](const char* key) {
+                    return row->GetMember<RE::PipboyValue*>(RE::BSFixedString(key));
+                };
+                std::uint32_t form = 0, count = 0;
+                if (ReadRowNumber(get("formID"), form) && form) {
+                    if (choice.form && form != choice.form) {
+                        Log("PIP_NODE rejected=form-conflict");
+                        return false;
                     }
-                    for (auto* stack = item.stackData.get(); stack;
-                        stack = stack->nextStack.get()) {
-                        ++stackCount;
+                    choice.form = form;
+                }
+                if (ReadRowNumber(get("count"), count) && count) {
+                    if (choice.count && choice.count != count) {
+                        Log("PIP_NODE rejected=count-conflict");
+                        return false;
                     }
-                    break;
+                    choice.count = count;
                 }
-                if (stackCount != 1) {
-                    Log("PIPBOY_SELECTION_NATIVE failed=stack-not-exact form=" +
-                        std::to_string(candidate) +
-                        " stacks=" + std::to_string(stackCount));
-                    return false;
+                choice.nativeRow = form && count && choice.form == form && choice.count == count;
+                auto* raw = get("StackID");
+                if (raw && raw->GetType() == RE::PipboyValue::kArray) {
+                    for (auto* value : static_cast<RE::PipboyArray*>(raw)->elements) {
+                        std::uint32_t id = UINT32_MAX;
+                        if (!ReadRowNumber(value, id) || id == UINT32_MAX) {
+                            Log("PIP_NODE rejected=invalid-index type=" +
+                                std::to_string(value ? static_cast<int>(value->GetType()) : -1));
+                            return false;
+                        }
+                        choice.indices.push_back(id);
+                    }
                 }
-                a_stackID = 0;
+                break;
             }
-
-            Log("PIPBOY_SELECTION_NATIVE index=" + std::to_string(a_selectedIndex) +
-                " form=" + std::to_string(a_formID) +
-                " stack=" + std::to_string(a_stackID));
-            return true;
+            std::string ids;
+            for (auto id : choice.indices) ids += std::to_string(id) + ",";
+            Log("PIP_NODE id=" + std::to_string(node) + " found=" + std::to_string(found) +
+                " count=" + std::to_string(choice.count) + " ids=[" + ids + "] hint=" +
+                std::to_string(hint) + " name=" + choice.label);
+            if (!choice.form) return false;
+            if (choice.indices.empty()) { choice.nativeRow = false; return !choice.label.empty(); }
+            if (hint != UINT32_MAX && std::find(choice.indices.begin(), choice.indices.end(), hint) == choice.indices.end())
+                Log("PIP_NODE rejected=hint-conflict");
+            return hint == UINT32_MAX ||
+                std::find(choice.indices.begin(), choice.indices.end(), hint) != choice.indices.end();
         }
 
         bool IsFavoriteUserEvent(std::string_view a_event)
@@ -565,40 +741,44 @@ namespace Aozora::SWF
             return button && IsQuickkeyUserEvent(button->QUserEvent().c_str());
         }
 
-        bool ShowPipboyQuickkeyDisabledHint()
+        void SubmitPipboyAction(std::uint32_t slot)
         {
-            if (g_pipboyQuickkeyHintShown.exchange(true)) {
-                return false;
+            std::uint32_t index = UINT32_MAX;
+            SelectedPipboyInventoryIndex(index);
+            PipboyChoice choice;
+            const bool resolved = ResolveChoice(index, choice);
+            const bool applied = resolved && ApplyPipboySelection(choice, slot);
+            Log("PIP_ACTION index=" + std::to_string(index) + " form=" + std::to_string(choice.form) +
+                " slot=" + std::to_string(slot) + " resolved=" + std::to_string(resolved) +
+                " applied=" + std::to_string(applied));
+            if (applied) {
+                QueuePipboyMarkers(true);
+                RE::UIUtils::PlayMenuSound("UIMenuOK");
             }
-            // Pip-Boy quickkeys are deliberately disabled. Hotkeys are edited
-            // in Aozora Favorites, while gameplay activation remains separate.
-            RE::SendHUDMessage::ShowHUDMessage("$AOZORA_HOTKEY_NOTICE", nullptr, true, false);
-            Log("PIPBOY_NATIVE_HINT numeric-disabled shown=1");
-            return true;
+            NotifyPipboyAction(applied, slot < 12);
         }
 
-        void HardBlockPipboyQuickkey(RE::ButtonEvent* a_event,
-            std::string_view a_layer)
+        void HandlePipboyQuickkey(RE::ButtonEvent* event, std::string_view layer)
         {
-            if (!a_event) {
-                return;
+            if (!event || event->disabled || ModifiedShortcut(event) || !IsPipboyInventoryContext()) return;
+            const auto name = std::string(event->QUserEvent().c_str());
+            auto slot = HotkeySlotForCode(event->GetBSButtonCode());
+            if (IsQuickkeyUserEvent(name)) {
+                const auto suffix = name.substr(8);
+                if (suffix == "0") slot = 9;
+                else if (suffix == "Minus" || suffix == "-") slot = 10;
+                else if (suffix == "Equals" || suffix == "=") slot = 11;
+                else slot = suffix[0] - '1';
             }
-            const auto originalEvent = std::string(a_event->QUserEvent().c_str());
-            const bool released = a_event->QReleased();
-            // IMenu::OnButtonEvent forwards its event to Scaleform without
-            // consulting handled, so kStop alone is not sufficient here.
-            // Remove the logical and physical Quickkey identity as well.
-            a_event->strUserEvent = RE::BSFixedString("AozoraBlockedQuickkey");
-            a_event->idCode = -1;
-            a_event->disabled = true;
-            a_event->handled = RE::InputEvent::HANDLED_RESULT::kStop;
-            if (released) {
-                const bool hintShown = ShowPipboyQuickkeyDisabledHint();
-                Log("PIPBOY_QUICKKEY_BLOCK layer=" + std::string(a_layer) +
-                    " event=" + originalEvent +
-                    " hardBlocked=1 hint=" +
-                    (hintShown ? "shown" : "suppressed") +
-                    " consumed=1 originalCalled=0");
+            if (slot >= 12) return;
+            const bool down = event->QJustPressed();
+            event->strUserEvent = RE::BSFixedString("");
+            event->idCode = -1;
+            event->disabled = true;
+            event->handled = RE::InputEvent::HANDLED_RESULT::kStop;
+            if (down) {
+                Log("PIP_KEY layer=" + std::string(layer) + " slot=" + std::to_string(slot));
+                SubmitPipboyAction(slot);
             }
         }
 
@@ -616,43 +796,6 @@ namespace Aozora::SWF
             if (released) {
                 Log("MENU_ESCAPE_BLOCK layer=" + std::string(a_layer) +
                     " consumed=1 originalCalled=0");
-            }
-        }
-
-        void SchedulePipboyFavoriteRetry(std::uint32_t a_attempt);
-
-        void RunPipboyFavoriteRetry(std::uint32_t a_attempt)
-        {
-            g_pipboyFavoriteRetryPending = false;
-            if (!IsPipboyOpen() || !IsPipboyInventoryContext()) {
-                Log("PIPBOY_NATIVE_INPUT selection-retry failed");
-                return;
-            }
-            std::uint32_t selectedIndex = 0;
-            const bool handled = SelectedPipboyInventoryIndex(selectedIndex) &&
-                ToggleFavoriteForPipboyIndex(selectedIndex);
-            if (handled) {
-                Log("PIPBOY_NATIVE_INPUT selection-retry success");
-                return;
-            }
-            if (a_attempt < 2) {
-                SchedulePipboyFavoriteRetry(a_attempt + 1);
-                return;
-            }
-            Log("PIPBOY_NATIVE_INPUT selection-retry failed");
-        }
-
-        void SchedulePipboyFavoriteRetry(std::uint32_t a_attempt)
-        {
-            if (g_pipboyFavoriteRetryPending.exchange(true)) {
-                return;
-            }
-            Log("PIPBOY_NATIVE_INPUT selection-retry queued");
-            auto retry = [a_attempt] { RunPipboyFavoriteRetry(a_attempt); };
-            if (auto* tasks = F4SE::GetTaskInterface()) {
-                tasks->AddUITask(std::move(retry));
-            } else {
-                retry();
             }
         }
 
@@ -678,16 +821,22 @@ namespace Aozora::SWF
                 return;
             }
 
+            if (a_event->disabled) return;
             const auto userEvent = std::string_view(a_event->QUserEvent().c_str());
             const bool favoriteEvent = IsFavoriteUserEvent(userEvent);
-            const bool quickkeyEvent = IsQuickkeyUserEvent(userEvent);
+            const bool quickkeyEvent = IsPipboyInventoryContext() && (IsQuickkeyUserEvent(userEvent) ||
+                (a_event->device == RE::INPUT_DEVICE::kKeyboard && HotkeySlotForCode(a_event->GetBSButtonCode()) < 12));
+            // Skip our and vanilla binding actions without rewriting the shared event.
+            if ((quickkeyEvent || (favoriteEvent && IsPipboyInventoryContext())) &&
+                ModifiedShortcut(a_event)) return;
             if (quickkeyEvent) {
-                HardBlockPipboyQuickkey(const_cast<RE::ButtonEvent*>(a_event),
+                HandlePipboyQuickkey(const_cast<RE::ButtonEvent*>(a_event),
                     "pipboy-native");
                 return;
             }
-            if (!a_event->QReleased() || !favoriteEvent) {
+            if (!favoriteEvent) {
                 forward();
+                if (a_event->QReleased()) QueuePipboyMarkers(false);
                 return;
             }
 
@@ -697,20 +846,10 @@ namespace Aozora::SWF
                 forward();
                 return;
             }
-            std::uint32_t selectedIndex = 0;
-            if (!SelectedPipboyInventoryIndex(selectedIndex)) {
-                Log("PIPBOY_NATIVE_INPUT consumed=1 originalCalled=0 reason=selection");
-                SchedulePipboyFavoriteRetry(1);
+            if (a_event->device == RE::INPUT_DEVICE::kKeyboard ? !a_event->QJustPressed() : !a_event->QReleased()) {
                 return;
             }
-            const bool handled = ToggleFavoriteForPipboyIndex(selectedIndex);
-            if (handled) {
-                Log("PIPBOY_NATIVE_INPUT action=favorite-toggle source=favorite "
-                    "consumed=1 originalCalled=0");
-                return;
-            }
-            Log("PIPBOY_NATIVE_INPUT consumed=1 originalCalled=0 reason=selection");
-            SchedulePipboyFavoriteRetry(1);
+            SubmitPipboyAction(0xFFFFFFFFu);
         }
 
         void InstallPipboyNativeInputHook()
@@ -983,7 +1122,7 @@ namespace Aozora::SWF
             }
         }
 
-        void RouteExclusiveButtons(const RE::InputEvent* a_head)
+        void RouteExclusiveButtons(const RE::InputEvent* a_head, ShortcutModifiers::Receiver receiver)
         {
             for (auto* input = a_head; input; input = input->next) {
                 const auto* button = input->As<RE::ButtonEvent>();
@@ -1002,6 +1141,53 @@ namespace Aozora::SWF
                     button->device == RE::INPUT_DEVICE::kMouse || IsConsoleTrigger(button)) {
                     continue;
                 }
+                if (button->device == RE::INPUT_DEVICE::kKeyboard) {
+                    const auto code = button->GetBSButtonCode();
+                    const bool shortcut = HotkeySlotForCode(code) < 12 || IsFavoritesTrigger(button) ||
+                        IsQuickkeyButtonEvent(button) || code == RE::BS_BUTTON_CODE::kQ ||
+                        IsFavoriteUserEvent(button->QUserEvent().c_str());
+                    if (shortcut) {
+                        const bool fresh = button->QJustPressed();
+                        const bool ctrl = fresh && code != RE::BS_BUTTON_CODE::kLControl &&
+                            code != RE::BS_BUTTON_CODE::kRControl && GetAsyncKeyState(VK_CONTROL) < 0;
+                        const bool shift = fresh && code != RE::BS_BUTTON_CODE::kLShift &&
+                            code != RE::BS_BUTTON_CODE::kRShift && GetAsyncKeyState(VK_SHIFT) < 0;
+                        const bool first = g_shortcutModifiers.Observe(button->idCode, button, receiver,
+                            fresh, ctrl, shift);
+                        if (ModifiedShortcut(button) && !FavoritesMenu::IsOpen() && !g_customOpenRequested.load()) {
+                            if (first) {
+                                // Clear stale ownership without editing the shared keyboard event.
+                                const auto key = (static_cast<std::uint64_t>(button->device.underlying()) << 32) |
+                                    static_cast<std::uint32_t>(button->idCode);
+                                g_exclusiveButtons.erase(key);
+                                Log("SHORTCUT_PASS code=" + std::to_string(button->idCode) +
+                                    " ctrl=" + std::to_string(ctrl) + " shift=" + std::to_string(shift));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if (button->device == RE::INPUT_DEVICE::kKeyboard && IsPipboyOpen()) {
+                    const auto code = button->GetBSButtonCode();
+                    const auto action = std::string_view(button->QUserEvent().c_str());
+                    const bool number = HotkeySlotForCode(code) < 12 || IsQuickkeyUserEvent(action);
+                    const bool favorite = IsFavoriteUserEvent(action) ||
+                        (code == RE::BS_BUTTON_CODE::kQ && action.empty());
+                    if ((number || favorite) && IsPipboyInventoryContext()) {
+                        auto* event = const_cast<RE::ButtonEvent*>(button);
+                        if (favorite) {
+                            const bool down = event->QJustPressed();
+                            event->disabled = true;
+                            event->strUserEvent = RE::BSFixedString("");
+                            event->idCode = -1;
+                            event->handled = RE::InputEvent::HANDLED_RESULT::kStop;
+                            if (down) SubmitPipboyAction(0xFFFFFFFFu);
+                        } else {
+                            HandlePipboyQuickkey(event, "input-receiver");
+                        }
+                        continue;
+                    }
+                }
                 const auto key = (static_cast<std::uint64_t>(button->device.underlying()) << 32) |
                     static_cast<std::uint32_t>(button->idCode);
                 // A fresh down is authoritative even if a previous release
@@ -1019,9 +1205,13 @@ namespace Aozora::SWF
                 const bool aozoraShortcut = dpad ?
                     DPadActionForInput(button->QUserEvent().c_str(), button->GetBSButtonCode()) ==
                         DPadInputAction::AozoraFavorites : IsFavoritesTrigger(button);
-                const bool opensMenu = !menuOpen && !pending && !latched &&
+                const auto slot = button->device == RE::INPUT_DEVICE::kKeyboard ?
+                    HotkeySlotForCode(button->GetBSButtonCode()) : 0xFFFFFFFFu;
+                const bool activate = !menuOpen && !pending && !latched && button->QJustPressed() &&
+                    slot < 12 && IsGameplayFavoritesContext() && HasHotkeySlot(slot);
+                const bool opensMenu = !activate && !menuOpen && !pending && !latched &&
                     button->QJustPressed() && aozoraShortcut && IsGameplayFavoritesContext();
-                if (!latched && !menuOpen && !pending && !opensMenu) {
+                if (!activate && !latched && !menuOpen && !pending && !opensMenu) {
                     // In particular, vanilla directions remain byte-for-byte
                     // unchanged while our menu is closed.
                     continue;
@@ -1050,6 +1240,11 @@ namespace Aozora::SWF
                 consumed->value = 0.0F;
                 consumed->heldDownSecs = 0.0F;
                 consumed->handled = RE::InputEvent::HANDLED_RESULT::kStop;
+                if (activate) {
+                    ++actionRevision;
+                    const bool accepted = ActivateHotkeySlot(slot);
+                    Log("HOTKEY_SINGLE slot=" + std::to_string(slot) + " accepted=" + std::to_string(accepted));
+                }
                 if (pressed || released) {
                     Log("EXCLUSIVE_INPUT action=consume code=" + std::to_string(code) +
                         " released=" + std::to_string(released));
@@ -1059,7 +1254,7 @@ namespace Aozora::SWF
 
         void MenuInputProcessingHook(RE::BSInputEventReceiver* a_self, const RE::InputEvent* a_head)
         {
-            RouteExclusiveButtons(a_head);
+            RouteExclusiveButtons(a_head, ShortcutModifiers::Receiver::Menu);
             if (g_originalMenuInputProcessing) {
                 g_originalMenuInputProcessing(a_self, a_head);
             }
@@ -1067,7 +1262,7 @@ namespace Aozora::SWF
 
         void PlayerInputProcessingHook(RE::BSInputEventReceiver* a_self, const RE::InputEvent* a_head)
         {
-            RouteExclusiveButtons(a_head);
+            RouteExclusiveButtons(a_head, ShortcutModifiers::Receiver::Player);
             if (g_originalPlayerInputProcessing) {
                 g_originalPlayerInputProcessing(a_self, a_head);
             }
@@ -1088,15 +1283,15 @@ namespace Aozora::SWF
                 const RE::MenuOpenCloseEvent& a_event,
                 RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
             {
+                if (a_event.menuName == RE::BSFixedString("ExamineMenu")) {
+                    QueueWorkshopBoundary(a_event.opening);
+                    return RE::BSEventNotifyControl::kContinue;
+                }
                 if (a_event.menuName == RE::BSFixedString("PipboyMenu")) {
-                    g_pipboyQuickkeyHintShown = false;
-                    if (a_event.opening) {
-                        // Remove numeric Favorite markers left by older
-                        // versions or by the vanilla manager before the
-                        // Pip-Boy inventory is displayed. Aozora's own
-                        // marker (-1) is restored by ClearVanillaFavorites.
-                        ClearVanillaFavorites();
-                    }
+                    ++markerGeneration;
+                    markerPending = false;
+                    markerDirty = a_event.opening;
+                    if (a_event.opening) QueuePipboyMarkers(true);
                     return RE::BSEventNotifyControl::kContinue;
                 }
                 if (a_event.menuName != RE::BSFixedString("FavoritesMenu")) {
@@ -1154,24 +1349,13 @@ namespace Aozora::SWF
                 return false;
             }
             if (IsPipboyOpen() && IsQuickkeyButtonEvent(a_event)) {
-                const auto* button = a_event->As<RE::ButtonEvent>();
-                const auto eventName = button ?
-                    std::string(button->QUserEvent().c_str()) : std::string{};
-                HardBlockPipboyQuickkey(const_cast<RE::ButtonEvent*>(button),
-                    "favorites-manager");
-                if (button && button->QReleased()) {
-                    Log("FAVORITES_MANAGER_INPUT event=" +
-                        eventName +
-                        " pipboyOpen=1 blocked=1 originalCalled=0");
-                }
+                HandlePipboyQuickkey(const_cast<RE::ButtonEvent*>(a_event->As<RE::ButtonEvent>()), "favorites-manager");
                 return false;
             }
-            // Reject only the native favorites consumer in restricted states;
-            // keep the shared numeric key intact for dialogue/text UI handlers.
+            // Suppress only the vanilla numbered consumer. Leave dialogue/text input intact.
             if (const auto* button = a_event ? a_event->As<RE::ButtonEvent>() : nullptr;
                 button && button->device == RE::INPUT_DEVICE::kKeyboard &&
-                HotkeySlotForCode(button->GetBSButtonCode()) < 12 &&
-                !IsGameplayFavoritesContext()) {
+                HotkeySlotForCode(button->GetBSButtonCode()) < 12) {
                 return false;
             }
             // Pip-Boy owns its own favorite input path. Preserve that
@@ -1207,6 +1391,7 @@ namespace Aozora::SWF
 
             void OnButtonEvent(const RE::ButtonEvent* a_event) override
             {
+                if (ModifiedShortcut(a_event)) return;
                 if (a_event && FavoritesMenu::IsOpen() &&
                     a_event->GetBSButtonCode() == RE::BS_BUTTON_CODE::kEscape) {
                     auto* event = const_cast<RE::ButtonEvent*>(a_event);
@@ -1223,7 +1408,7 @@ namespace Aozora::SWF
                     // This handler is registered at the front of MenuControls.
                     // Rewrite the event before it can reach Pip-Boy or any
                     // vanilla Quickkey consumer.
-                    HardBlockPipboyQuickkey(const_cast<RE::ButtonEvent*>(a_event),
+                    HandlePipboyQuickkey(const_cast<RE::ButtonEvent*>(a_event),
                         "menu-controls");
                     return;
                 }
@@ -1240,20 +1425,6 @@ namespace Aozora::SWF
                         FavoritesMenu::Open();
                     }
                     return;
-                }
-                if (a_event && a_event->QJustPressed() &&
-                    a_event->device == RE::INPUT_DEVICE::kKeyboard &&
-                    IsGameplayFavoritesContext()) {
-                    const auto slot = HotkeySlotForCode(a_event->GetBSButtonCode());
-                    if (slot < 12 && HasHotkeySlot(slot)) {
-                        const auto activated = ActivateHotkeySlot(slot);
-                        const_cast<RE::ButtonEvent*>(a_event)->handled =
-                            RE::InputEvent::HANDLED_RESULT::kStop;
-                        Log("PLAYER_INPUT_CAPTURED action=activate-hotkey-front slot=" +
-                            std::to_string(slot) + " result=" +
-                            std::to_string(activated ? 1 : 0));
-                        return;
-                    }
                 }
                 if (!a_event || !a_event->QJustPressed() || !IsFavoritesTrigger(a_event) ||
                     FavoritesMenu::IsOpen() ||
@@ -1315,10 +1486,6 @@ namespace Aozora::SWF
                 if (IsFavoritesTrigger(button)) {
                     return IsGameplayFavoritesContext();
                 }
-                if (button->device == RE::INPUT_DEVICE::kKeyboard && IsGameplayFavoritesContext()) {
-                    const auto slot = HotkeySlotForCode(button->GetBSButtonCode());
-                    return slot < 12 && HasHotkeySlot(slot);
-                }
                 return false;
             }
 
@@ -1346,7 +1513,7 @@ namespace Aozora::SWF
                 }
                 if (IsPipboyOpen() &&
                     IsQuickkeyUserEvent(a_event->QUserEvent().c_str())) {
-                    HardBlockPipboyQuickkey(const_cast<RE::ButtonEvent*>(a_event),
+                    HandlePipboyQuickkey(const_cast<RE::ButtonEvent*>(a_event),
                         "player-controls");
                     return;
                 }
@@ -1356,17 +1523,7 @@ namespace Aozora::SWF
                 if (!a_event->QJustPressed()) {
                     return;
                 }
-                if (!IsFavoritesTrigger(a_event)) {
-                    if (a_event->device == RE::INPUT_DEVICE::kKeyboard && IsGameplayFavoritesContext()) {
-                        const auto slot = HotkeySlotForCode(a_event->GetBSButtonCode());
-                        if (slot < 12 && ActivateHotkeySlot(slot)) {
-                            auto* event = const_cast<RE::ButtonEvent*>(a_event);
-                            event->handled = RE::InputEvent::HANDLED_RESULT::kStop;
-                            Log("PLAYER_INPUT_CAPTURED action=activate-hotkey slot=" + std::to_string(slot));
-                        }
-                    }
-                    return;
-                }
+                if (ModifiedShortcut(a_event) || !IsFavoritesTrigger(a_event)) return;
                 if (!IsGameplayFavoritesContext()) {
                     return;
                 }
@@ -1466,12 +1623,14 @@ namespace Aozora::SWF
                 MixSnapshotHash(hash, entry.instanceKey);
                 MixSnapshotHash(hash, entry.hotkeySlot);
                 MixSnapshotHash(hash, entry.count);
+            MixSnapshotHash(hash, entry.status);
                 MixSnapshotHash(hash, entry.equipped ? 1 : 0);
                 MixSnapshotHash(hash, entry.useCount);
                 MixSnapshotString(hash, entry.name);
                 MixSnapshotString(hash, entry.type);
                 MixSnapshotString(hash, entry.iconLibrary);
                 MixSnapshotString(hash, entry.iconClass);
+                MixSnapshotString(hash, entry.fusionKey);
                 MixSnapshotString(hash, entry.iconCategory);
             }
             return hash;
@@ -1482,26 +1641,17 @@ namespace Aozora::SWF
             return RE::BSFixedString(FavoritesMenu::MENU_NAME.data());
         }
 
-        void ScheduleFavoriteActivation(std::uint32_t a_formID, std::uint64_t a_instanceKey)
+        struct MenuActivation {
+            std::uint32_t form;
+            std::uint64_t key;
+        };
+        std::optional<MenuActivation> pendingActivation;
+
+        void ScheduleFavoriteActivation(std::uint32_t form, std::uint64_t key)
         {
-            std::thread([a_formID, a_instanceKey] {
-                Sleep(30);
-                if (auto* tasks = F4SE::GetTaskInterface()) {
-                    tasks->AddTask([a_formID, a_instanceKey] {
-                        const bool accepted = ActivateFavorite(a_formID, a_instanceKey);
-                        Log("UI_ACTION activate accepted=" + std::to_string(accepted ? 1 : 0));
-                        if (accepted) {
-                            FavoritesMenu::RefreshSnapshotIfOpen();
-                        }
-                    });
-                } else {
-                    const bool accepted = ActivateFavorite(a_formID, a_instanceKey);
-                    Log("UI_ACTION activate accepted=" + std::to_string(accepted ? 1 : 0));
-                    if (accepted) {
-                        FavoritesMenu::RefreshSnapshotIfOpen();
-                    }
-                }
-            }).detach();
+            if (pendingActivation || g_closeQueued || !FavoritesMenu::IsOpen()) return;
+            pendingActivation = MenuActivation{form, key};
+            FavoritesMenu::Close();
         }
 
         void ScheduleFavoriteRemoval(std::uint32_t a_formID, std::uint64_t a_instanceKey)
@@ -1557,14 +1707,6 @@ namespace Aozora::SWF
 
     }
 
-    bool ResolvePipboySelectionByIndex(
-        std::uint32_t a_selectedIndex,
-        std::uint32_t& a_formID,
-        std::uint32_t& a_stackID)
-    {
-        return NativePipboySelectionByIndex(a_selectedIndex, a_formID, a_stackID);
-    }
-
     namespace
     {
         void EnsureAozoraTranslations(RE::BSScaleformManager* a_scaleform)
@@ -1604,6 +1746,7 @@ namespace Aozora::SWF
         MapCodeObjectFunctions();
         bool loaded = false;
         if (scaleform) {
+            ScopedMenuProfile loadProfile{ "load-movie" };
             // Use the native LoadMovie entry first. Besides being the path
             // used by Bethesda's menus, it is the entry intercepted by F4SE
             // for installing the global root.f4se Scaleform object. Keep the
@@ -1720,7 +1863,7 @@ namespace Aozora::SWF
             " args=" + std::to_string(a_params.argCount));
         switch (function) {
         case NativeFunction::kInitialize:
-            PushSnapshot();
+            if (sessionActive_ && !snapshotCacheValid_) PushSnapshot();
             break;
         case NativeFunction::kClose:
             Close();
@@ -1736,7 +1879,6 @@ namespace Aozora::SWF
                 const auto formID = ParamUInt32(a_params, 0);
                 const auto instanceKey = ParamUInt64(a_params, 1);
                 Log("UI_ACTION activate queued form=" + std::to_string(formID));
-                Close();
                 ScheduleFavoriteActivation(formID, instanceKey);
             }
             break;
@@ -1774,6 +1916,7 @@ namespace Aozora::SWF
 
     void FavoritesMenu::OnAddedToMenuStack()
     {
+        stickNavigation_ = {};
         RE::GameMenuBase::OnAddedToMenuStack();
         g_closeQueued = false;
         if (!movieLoaded_ || !uiMovie) {
@@ -1781,20 +1924,36 @@ namespace Aozora::SWF
             Close();
             return;
         }
+        ScopedSettingsRead settingsRead;
+        ++actionRevision;
+        pendingActivation.reset();
         BeginSession();
         g_customOpenRequested = false;
         InitializeStore();
-        Log("MENU_STACK opening=true");
+        if (ReadLogLevel() >= static_cast<int>(LogLevel::Debug)) CaptureWeaponIdentity();
         PushSnapshot();
     }
 
     void FavoritesMenu::OnRemovedFromMenuStack()
     {
+        stickNavigation_ = {};
+        const auto request = pendingActivation;
+        pendingActivation.reset();
         EndSession();
         g_closeQueued = false;
         g_customOpenRequested = false;
         Log("MENU_STACK opening=false");
         RE::GameMenuBase::OnRemovedFromMenuStack();
+        if (request) {
+            if (auto* tasks = F4SE::GetTaskInterface()) {
+                const auto revision = ++actionRevision;
+                tasks->AddTask([request, revision] {
+                    if (actionRevision != revision || FavoritesMenu::IsOpen()) return;
+                    const bool accepted = ActivateFavorite(request->form, request->key);
+                    Log("UI_ACTION activate accepted=" + std::to_string(accepted));
+                });
+            }
+        }
     }
 
     bool FavoritesMenu::ShouldHandleEvent(const RE::InputEvent* a_event)
@@ -1832,6 +1991,12 @@ namespace Aozora::SWF
 
         // Keep keyboard/gamepad input inside the modal menu. Leave mouse
         // buttons available to the Scaleform movie for its own click events.
+        // The sidebar is modal. Do not let a chord rebind a slot, remove a row or close it.
+        if (ModifiedShortcut(a_event) && (HotkeySlotForCode(code) < 12 ||
+            code == RE::BS_BUTTON_CODE::kQ || IsFavoritesTrigger(a_event))) {
+            event->handled = RE::InputEvent::HANDLED_RESULT::kStop;
+            return;
+        }
         if (a_event->device != RE::INPUT_DEVICE::kMouse &&
             a_event->QJustPressed() && IsFavoritesTrigger(a_event)) {
             event->handled = RE::InputEvent::HANDLED_RESULT::kStop;
@@ -1884,6 +2049,19 @@ namespace Aozora::SWF
         RE::IMenu::OnButtonEvent(a_event);
     }
 
+    void FavoritesMenu::AdvanceMovie(float delta, std::uint64_t time)
+    {
+        if (!uiMovie || !OnStack() || !IsMenuDisplayEnabled() || g_closeQueued) {
+            stickNavigation_ = {};
+        } else if (const auto step = stickNavigation_.Repeat(GetTickCount64())) {
+            MoveSelectionNative(step, 2);
+            Log("STICK_NAV repeat=" + std::to_string(step));
+        }
+        if (sessionActive_ && !g_closeQueued && uiMovie && OnStack() && IsMenuDisplayEnabled() &&
+            !fusionPending_.empty()) PollFusionIcons();
+        RE::GameMenuBase::AdvanceMovie(delta, time);
+    }
+
     void FavoritesMenu::OnThumbstickEvent(const RE::ThumbstickEvent* a_event)
     {
         if (!a_event || !uiMovie) {
@@ -1891,25 +2069,23 @@ namespace Aozora::SWF
         }
         auto* event = const_cast<RE::ThumbstickEvent*>(a_event);
         event->handled = RE::InputEvent::HANDLED_RESULT::kStop;
-        if (a_event->QIDCode() != RE::ThumbstickEvent::kLeft ||
-            a_event->prevDir == a_event->currDir || a_event->currDir == RE::DIRECTION_VAL::kNone) {
-            return;
-        }
+        if (a_event->QIDCode() != RE::ThumbstickEvent::kLeft) return;
+        using Stick = StickNavigation;
+        auto dir = Stick::None;
         switch (a_event->currDir) {
-        case RE::DIRECTION_VAL::kUp:
-            MoveSelectionNative(-1, 2);
-            break;
-        case RE::DIRECTION_VAL::kDown:
-            MoveSelectionNative(1, 2);
-            break;
-        case RE::DIRECTION_VAL::kLeft:
-            MoveCategoryNative(-1, 2);
-            break;
-        case RE::DIRECTION_VAL::kRight:
-            MoveCategoryNative(1, 2);
-            break;
-        default:
-            break;
+        case RE::DIRECTION_VAL::kUp: dir = Stick::Up; break;
+        case RE::DIRECTION_VAL::kDown: dir = Stick::Down; break;
+        case RE::DIRECTION_VAL::kLeft: dir = Stick::Left; break;
+        case RE::DIRECTION_VAL::kRight: dir = Stick::Right; break;
+        default: break;
+        }
+        if (!stickNavigation_.Press(a_event->xValue, a_event->yValue, dir, GetTickCount64())) return;
+        if (dir == Stick::Left || dir == Stick::Right) {
+            MoveCategoryNative(dir == Stick::Left ? -1 : 1, 2);
+            Log("STICK_NAV category=" + std::to_string(categoryIndex_));
+        } else {
+            MoveSelectionNative(static_cast<int>(dir), 2);
+            Log("STICK_NAV step=" + std::to_string(static_cast<int>(dir)));
         }
     }
 
@@ -2009,7 +2185,6 @@ namespace Aozora::SWF
         }
         const auto& entry = entries_[visible[selectedIndex_]];
         Log("NATIVE_ACTION activate form=" + std::to_string(entry.formID));
-        Close();
         ScheduleFavoriteActivation(entry.formID, entry.instanceKey);
     }
 
@@ -2080,7 +2255,10 @@ namespace Aozora::SWF
             categoryIndex_ = 0;
         }
         g_lastCategoryIndex = categoryIndex_;
-        entries_ = Snapshot();
+        {
+            ScopedMenuProfile scan{ "store" };
+            entries_ = Snapshot(true);
+        }
         const auto visible = VisibleEntryIndexes();
         if (visible.empty()) {
             selectedIndex_ = 0;
@@ -2102,6 +2280,9 @@ namespace Aozora::SWF
                 " hash=" + std::to_string(entryHash));
             return;
         }
+        fusionPending_.clear();
+        fusionRevision_ = Fusion::Revision();
+        std::size_t readyIcons = 0;
         Scaleform::GFx::Value snapshot;
         Scaleform::GFx::Value items;
         uiMovie->CreateArray(std::addressof(items));
@@ -2124,10 +2305,25 @@ namespace Aozora::SWF
             uiMovie->asMovieRoot->CreateString(std::addressof(type), entry.type.c_str());
             item.SetMember("type", type);
             item.SetMember("count", Scaleform::GFx::Value(entry.count));
+            item.SetMember("status", Scaleform::GFx::Value(entry.status));
             item.SetMember("equipped", Scaleform::GFx::Value(entry.equipped));
             Scaleform::GFx::Value iconLibrary;
             uiMovie->asMovieRoot->CreateString(std::addressof(iconLibrary), entry.iconLibrary.c_str());
             item.SetMember("iconLibrary", iconLibrary);
+            if (ReadLogLevel() >= static_cast<int>(LogLevel::Debug)) Log("FUSION_ROW form=" + std::to_string(entry.formID) + " id=" + std::to_string(entry.instanceKey) +
+                " source=" + (entry.fusionKey.empty() ? "basic" : entry.fusionKey.substr(0,entry.fusionKey.starts_with("fhr:") ? 4 : 48)) +
+                " keyHash=" + std::to_string(std::hash<std::string>{}(entry.fusionKey)));
+            if (!entry.fusionKey.empty()) {
+                std::string pixels;
+                if (!Fusion::Read(entry.fusionKey, pixels)) {
+                    fusionPending_.push_back(static_cast<std::size_t>(&entry - entries_.data()));
+                } else if (!pixels.empty()) {
+                    Scaleform::GFx::Value image;
+                    uiMovie->asMovieRoot->CreateString(&image, pixels.c_str());
+                    item.SetMember("fusionRuns", image);
+                    ++readyIcons;
+                }
+            }
             Scaleform::GFx::Value iconClass;
             uiMovie->asMovieRoot->CreateString(std::addressof(iconClass), entry.iconClass.c_str());
             item.SetMember("iconClass", iconClass);
@@ -2310,7 +2506,13 @@ namespace Aozora::SWF
         currentLayout.SetMember("mascots", mascots);
         layout.SetMember("current", currentLayout);
         snapshot.SetMember("layout", layout);
+        ScopedMenuProfile apply{ "apply-snapshot" };
         const bool invoked = uiMovie->Invoke("root1.Menu_mc.ApplySnapshot", nullptr, std::addressof(snapshot), 1);
+        if (!invoked) fusionPending_.clear();
+        fusionPoll_ = 0;
+        fusionDeadline_ = GetTickCount64() + 15000;
+        Log(std::string("FUSION_ICON api=") + Fusion::Status() + " cached=" + std::to_string(readyIcons) +
+            " pending=" + std::to_string(fusionPending_.size()) + " invoke=" + std::to_string(invoked));
         if (invoked) {
             snapshotCacheValid_ = true;
             lastCategory_ = categoryIndex_;
@@ -2321,6 +2523,39 @@ namespace Aozora::SWF
             " category=" + std::to_string(categoryIndex_) +
             " selected=" + std::to_string(selectedIndex_) +
             " invoke=" + std::to_string(invoked ? 1 : 0));
+    }
+
+    void FavoritesMenu::PollFusionIcons()
+    {
+        const auto now = GetTickCount64();
+        if (now >= fusionDeadline_) {
+            Log("FUSION_ICON timeout pending=" + std::to_string(fusionPending_.size()));
+            fusionPending_.clear();
+            return;
+        }
+        if (now < fusionPoll_) return;
+        fusionPoll_ = now + 32;
+        if (auto* main = RE::Main::GetSingleton(); main && main->freezeTime) Fusion::PumpPaused();
+        const auto revision = Fusion::Revision();
+        if (revision == fusionRevision_) return;
+        fusionRevision_ = revision;
+        // Indices refer to the exact items array sent to this movie, before category filtering.
+        std::erase_if(fusionPending_, [&](std::size_t index) {
+            if (index >= entries_.size()) return true;
+            const auto& entry = entries_[index];
+            std::string pixels;
+            if (!Fusion::Read(entry.fusionKey, pixels)) return false;
+            bool applied = false;
+            if (!pixels.empty()) {
+                Scaleform::GFx::Value args[2];
+                args[0] = Scaleform::GFx::Value(static_cast<std::uint32_t>(index));
+                uiMovie->asMovieRoot->CreateString(&args[1], pixels.c_str());
+                applied = uiMovie->Invoke("root1.Menu_mc.ApplyFusionIcon", nullptr, args, 2);
+            }
+            Log("FUSION_ICON form=" + std::to_string(entry.formID) + " outlineBytes=" +
+                std::to_string(pixels.size()) + " invoke=" + std::to_string(applied));
+            return true;
+        });
     }
 
     void FavoritesMenu::BeginSession()
@@ -2367,6 +2602,7 @@ namespace Aozora::SWF
         if (!sessionActive_ && !timeCaptured_) {
             return;
         }
+        fusionPending_.clear();
         sessionActive_ = false;
         SetGameplayHandlersEnabled(true);
         if (timeCaptured_) {

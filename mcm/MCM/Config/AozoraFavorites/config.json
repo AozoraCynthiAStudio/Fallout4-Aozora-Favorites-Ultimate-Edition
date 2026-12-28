@@ -84,6 +84,13 @@
     },
     { "type": "section", "text": "$AOZORA_MCM_SECTION_BEHAVIOR" },
     {
+      "id": "bShowUpdateNotifications:General",
+      "type": "switcher",
+      "text": "$AOZORA_MCM_NOTIFY_TEXT",
+      "help": "$AOZORA_MCM_NOTIFY_HELP",
+      "valueOptions": { "sourceType": "ModSettingBool", "default": false }
+    },
+    {
       "id": "fSlowMotionScale:General",
       "type": "slider",
       "text": "$AOZORA_MCM_TIMESCALE_TEXT",

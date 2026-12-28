@@ -1,4 +1,10 @@
+#include "Aozora/FusionIcons.h"
 #include "Aozora/FavoriteStore.h"
+#include "Aozora/Workshop.h"
+#include "Aozora/Selection.h"
+#include "Aozora/Archive.h"
+#include "Aozora/ConsumptionWindow.h"
+#include <unordered_set>
 
 #include <algorithm>
 #include <array>
@@ -23,9 +29,14 @@
 #include "RE/B/BGSObjectInstance.h"
 #include "RE/B/BGSKeywordForm.h"
 #include "RE/B/BGSObjectInstanceExtra.h"
-#include "RE/E/ExtraFavorite.h"
+#include "RE/E/ExtraUniqueID.h"
 #include "RE/F/FavoritesManager.h"
 #include "RE/Fallout.h"
+#include "RE/T/TESDataHandler.h"
+#include "RE/T/TESFile.h"
+#include "RE/S/SendHUDMessage.h"
+#include "RE/E/EquippedItem.h"
+#include "RE/M/MiddleHighProcessData.h"
 #include "RE/I/InventoryInterface.h"
 #include "RE/P/PipboyMenu.h"
 #include "RE/U/UI.h"
@@ -46,11 +57,10 @@ namespace Aozora::SWF
     namespace
     {
         constexpr std::uint32_t QUICKKEY_NONE = 0xFFFFFFFFu;
-        constexpr std::uint32_t SERIALIZATION_ID = 'AoFM';
-        constexpr std::uint32_t USAGE_RECORD = 'USAG';
-        constexpr std::uint32_t USAGE_RECORD_VERSION = 1;
-        constexpr std::uint32_t FAVORITES_V2_RECORD = 'FAV2';
-        constexpr std::uint32_t FAVORITES_V2_RECORD_VERSION = 2;
+        constexpr std::uint32_t FAVORITES_RECORD = 'AF12';
+        constexpr std::uint32_t GROUP_RECORD = 'AG13';
+        // Opt in only after an explicit grouped selection. Test 12 singletons stay strict.
+        std::unordered_set<std::uint32_t> groupedIDs;
         using DrinkPotion_t = bool (*)(RE::Actor*, RE::AlchemyItem*, std::uint32_t);
 
         struct Identity
@@ -80,13 +90,7 @@ namespace Aozora::SWF
             }
         };
 
-        struct StoredFavorite
-        {
-            std::uint32_t formID{ 0 };
-            std::uint64_t instanceKey{ 0 };
-            std::uint32_t hotkeySlot{ QUICKKEY_NONE };
-            std::uint32_t addOrder{ 0 };
-        };
+        using StoredFavorite = Archive::Row;
 
         struct FISIconRule
         {
@@ -111,8 +115,6 @@ namespace Aozora::SWF
         std::vector<AutoTagRule> g_autoTagRules;
         bool g_autoTagRulesLoaded{ false };
         std::size_t g_autoTagFileCount{ 0 };
-        std::unordered_map<std::uint32_t, std::string> g_lastLoggedFisIcons;
-        std::unordered_map<std::uint32_t, std::string> g_lastLoggedEquipMatches;
 
         std::string TrimAscii(std::string value)
         {
@@ -480,17 +482,21 @@ namespace Aozora::SWF
             RE::BGSInventoryItem* item{ nullptr };
             RE::BGSInventoryItem::Stack* stack{ nullptr };
             std::uint32_t stackID{ 0 };
+            std::uint32_t total{ 0 };
         };
 
         std::mutex g_mutex;
         std::vector<StoredFavorite> g_favorites;
         std::unordered_map<Identity, std::size_t, IdentityHash> g_index;
-        std::unordered_map<std::uint32_t, std::uint32_t> g_useCounts;
+        std::uint32_t g_generation{1};
+        std::unordered_map<std::uint32_t, std::uint64_t> g_fileHashes;
+        StoredFavorite* FindExact(std::uint32_t, std::uint64_t);
+        void RecordUse(std::uint32_t form, std::uint64_t key)
+        {
+            if (auto* row = FindExact(form, key); row && row->uses < UINT32_MAX) ++row->uses;
+        }
         std::uint32_t g_nextAddOrder{ 1 };
         bool g_initialized{ false };
-        bool g_legacyMarkerMigrationAttempted{ false };
-        std::atomic_bool g_internalFavoriteUpdate{ false };
-        std::atomic<std::uint64_t> g_internalFavoriteUpdateUntil{ 0 };
         std::uint32_t g_weaponSwitchSerial{ 0 };
         StoredFavorite g_weaponSwitchFavorite{};
         bool g_weaponSwitchActive{ false };
@@ -711,19 +717,41 @@ namespace Aozora::SWF
             return result;
         }
 
-        void ExtendInternalFavoriteUpdate(std::uint64_t a_durationMs = 1000)
-        {
-            const auto deadline = GetTickCount64() + a_durationMs;
-            auto current = g_internalFavoriteUpdateUntil.load();
-            while (current < deadline &&
-                !g_internalFavoriteUpdateUntil.compare_exchange_weak(current, deadline)) {}
-        }
-
         std::uint64_t HashValue(std::uint64_t a_hash, std::uint64_t a_value)
         {
             a_hash ^= a_value + 0x9E3779B97F4A7C15ull + (a_hash << 6) + (a_hash >> 2);
             a_hash *= 0x100000001B3ull;
             return a_hash;
+        }
+
+        // Form IDs change with load order. Never restore a missing plugin by its old index.
+        const RE::TESFile* Owner(std::uint32_t form)
+        {
+            auto* data = RE::TESDataHandler::GetSingleton();
+            if (!data || !form || (form >> 24) == 0xff) return nullptr;
+            return (form >> 24) == 0xfe ?
+                data->LookupLoadedLightModByIndex((form >> 12) & 0xfff) :
+                data->LookupLoadedModByIndex(static_cast<std::uint8_t>(form >> 24));
+        }
+
+        std::uint64_t StableForm(std::uint32_t form)
+        {
+            if (!form || (form >> 24) == 0xff) return form;
+            const auto mask = (form >> 24) == 0xfe ? 0xfffu : 0xffffffu;
+            const auto prefix = form & ~mask;
+            auto [it, inserted] = g_fileHashes.try_emplace(prefix, prefix);
+            if (inserted) {
+                if (auto* file = Owner(form)) {
+                    std::uint64_t hash = 1469598103934665603ull;
+                    for (auto c : LowerAscii(std::string(file->GetFilename())))
+                        hash = HashValue(hash, static_cast<unsigned char>(c));
+                    it->second = hash;
+                } else {
+                    g_fileHashes.erase(it);
+                    return form;
+                }
+            }
+            return HashValue(it->second, form & mask);
         }
 
         std::uint64_t InstanceKeyForStack(const RE::BGSInventoryItem& a_item, std::uint32_t a_stackID)
@@ -735,7 +763,7 @@ namespace Aozora::SWF
             }
 
             constexpr std::uint64_t FNV_OFFSET = 1469598103934665603ull;
-            auto hash = HashValue(FNV_OFFSET, a_item.object->GetFormID());
+            auto hash = HashValue(FNV_OFFSET, StableForm(a_item.object->GetFormID()));
             const auto* stack = a_item.GetStackByID(a_stackID);
             if (!stack) {
                 return hash;
@@ -744,7 +772,7 @@ namespace Aozora::SWF
                     stack->extra->GetByType<RE::BGSObjectInstanceExtra>() : nullptr;
                 objectExtra && objectExtra->values) {
                 for (const auto& data : objectExtra->GetIndexData()) {
-                    hash = HashValue(hash, data.objectID);
+                    hash = HashValue(hash, StableForm(data.objectID));
                     hash = HashValue(hash, data.index);
                     hash = HashValue(hash, data.rank);
                     hash = HashValue(hash, data.disabled ? 1 : 0);
@@ -753,7 +781,7 @@ namespace Aozora::SWF
             if (stack->extra) {
                 if (auto* legendary = stack->extra->GetLegendaryMod()) {
                     hash = HashValue(hash, 0x4C4547454E444152ull);
-                    hash = HashValue(hash, legendary->GetFormID());
+                    hash = HashValue(hash, StableForm(legendary->GetFormID()));
                 }
             }
             const char* display = stack && stack->extra ?
@@ -770,12 +798,17 @@ namespace Aozora::SWF
 
         InventoryRef FindInventoryStack(RE::TESBoundObject* a_object, std::uint64_t a_instanceKey)
         {
-            InventoryRef fallback;
-            InventoryRef soleStack;
-            std::uint32_t stackCount = 0;
+            InventoryRef match;
+            const auto* record = a_object ? FindExact(a_object->GetFormID(), a_instanceKey) : nullptr;
+            const bool grouped = record && groupedIDs.contains(record->id);
+            const bool equipment = a_object && (a_object->Is(RE::ENUM_FORM_ID::kWEAP) ||
+                a_object->Is(RE::ENUM_FORM_ID::kARMO));
+            if (equipment && !a_instanceKey) {
+                return {};
+            }
             auto* player = RE::PlayerCharacter::GetSingleton();
             if (!player || !player->inventoryList || !a_object) {
-                return fallback;
+                return {};
             }
             for (auto& item : player->inventoryList->data) {
                 if (!item.object || item.object->GetFormID() != a_object->GetFormID()) {
@@ -783,27 +816,23 @@ namespace Aozora::SWF
                 }
                 std::uint32_t stackID = 0;
                 for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
-                    soleStack = { std::addressof(item), stack, stackID };
-                    ++stackCount;
-                    if (!fallback.item) {
-                        fallback = { std::addressof(item), stack, stackID };
+                    if (stack->GetCount() <= 0) continue;
+                    if (a_instanceKey && InstanceKeyForStack(item, stackID) != a_instanceKey) {
+                        continue;
                     }
-                    if (a_instanceKey != 0 && InstanceKeyForStack(item, stackID) == a_instanceKey) {
-                        return { std::addressof(item), stack, stackID };
+                    if (equipment && match.stack && !grouped) return {};
+                    const auto count = static_cast<std::uint32_t>(stack->GetCount());
+                    if (count > UINT32_MAX - match.total) return {};
+                    if (!match.stack || stack->IsEquipped()) {
+                        match = { std::addressof(item), stack, stackID, match.total };
                     }
-                    if (a_instanceKey == 0 && stack->IsEquipped()) {
-                        fallback = { std::addressof(item), stack, stackID };
+                    match.total += count;
+                    if (!equipment) {
+                        return match;
                     }
                 }
             }
-            // A stale display-name component can change an instance hash
-            // after a rename. Falling back is safe only when this form has a
-            // single inventory stack; with split stacks we must refuse to
-            // guess and risk equipping the wrong weapon.
-            if (a_instanceKey != 0) {
-                return stackCount == 1 ? soleStack : InventoryRef{};
-            }
-            return fallback;
+            return match;
         }
 
         std::uint32_t InventoryCountForForm(RE::TESBoundObject* a_object)
@@ -818,7 +847,7 @@ namespace Aozora::SWF
                     continue;
                 }
                 for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get()) {
-                    count += stack->GetCount();
+                    if (stack->GetCount() > 0) count += stack->GetCount();
                 }
             }
             return count;
@@ -862,74 +891,30 @@ namespace Aozora::SWF
             }
         }
 
-        bool IsEquippedForIdentity(RE::TESBoundObject* a_object, std::uint64_t a_instanceKey,
-            bool a_uniqueFavoriteForForm)
+        // Inventory flags can outlive a stack split. Corroborate weapons against the live actor.
+        bool ConfirmEquipped(const InventoryRef& selected)
         {
-            if (!a_object) {
-                return false;
-            }
-            if (a_instanceKey == 0) {
-                const auto selected = FindInventoryStack(a_object, 0);
-                return selected.stack && selected.stack->IsEquipped();
-            }
+            if (!selected.stack || !selected.stack->IsEquipped()) return false;
+            auto* object = selected.item->object;
+            if (!object->Is(RE::ENUM_FORM_ID::kWEAP)) return true;
             auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!player || !player->inventoryList) {
-                return false;
+            auto* data = player && player->currentProcess ? player->currentProcess->middleHigh : nullptr;
+            if (!data) return false;
+            auto* instance = selected.item->GetInstanceData(selected.stackID);
+            for (auto* other = selected.item->stackData.get(); other; other = other->nextStack.get()) {
+                if (other != selected.stack && other->IsEquipped()) return false;
             }
-            bool matchedIdentity = false;
-            bool matchedEquipped = false;
-            std::uint32_t equippedStackCount = 0;
-            for (auto& item : player->inventoryList->data) {
-                if (!item.object || item.object->GetFormID() != a_object->GetFormID()) {
-                    continue;
-                }
-                std::uint32_t stackID = 0;
-                for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
-                    if (stack->IsEquipped()) {
-                        ++equippedStackCount;
-                    }
-                    if (InstanceKeyForStack(item, stackID) == a_instanceKey) {
-                        matchedIdentity = true;
-                        matchedEquipped = matchedEquipped || stack->IsEquipped();
-                    }
-                }
+            const RE::BSAutoLock guard(data->equippedItemsLock);
+            for (const auto& equipped : data->equippedItems) {
+                if (equipped.item.object == object && equipped.item.instanceData.get() == instance) return true;
             }
-            if (matchedIdentity) {
-                return matchedEquipped;
-            }
-            // A stale key can survive a save/load or a display-name refresh.
-            // Resolve it only when the form has one favorite and exactly one
-            // equipped stack; never mark every same-form favorite by default.
-            return a_uniqueFavoriteForForm && equippedStackCount == 1;
-        }
-
-        InventoryRef FindEquippedInstance(
-            RE::TESBoundObject* a_object,
-            std::uint64_t a_excludedInstanceKey)
-        {
-            InventoryRef result;
-            auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!player || !player->inventoryList || !a_object) {
-                return result;
-            }
-            for (auto& item : player->inventoryList->data) {
-                if (!item.object || item.object->GetFormID() != a_object->GetFormID()) {
-                    continue;
-                }
-                std::uint32_t stackID = 0;
-                for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
-                    if (stack->IsEquipped() && InstanceKeyForStack(item, stackID) != a_excludedInstanceKey) {
-                        return { std::addressof(item), stack, stackID };
-                    }
-                }
-            }
-            return result;
+            return false;
         }
 
         bool IsEquipped(RE::TESBoundObject* a_object, std::uint64_t a_instanceKey)
         {
             const auto selected = FindInventoryStack(a_object, a_instanceKey);
-            return selected.stack && selected.stack->IsEquipped();
+            return ConfirmEquipped(selected);
         }
 
         bool IsTargetEquipped(std::uint32_t a_formID, std::uint64_t a_instanceKey)
@@ -938,12 +923,7 @@ namespace Aozora::SWF
             if (!object) {
                 return false;
             }
-            const auto favoriteCount = std::count_if(
-                g_favorites.begin(), g_favorites.end(),
-                [a_formID](const StoredFavorite& a_entry) { return a_entry.formID == a_formID; });
-            // This is the same identity-aware test used by Snapshot() for
-            // EQUIP_MATCH, including the unique-favorite stale-key fallback.
-            return IsEquippedForIdentity(object, a_instanceKey, favoriteCount == 1);
+            return IsEquipped(object, a_instanceKey);
         }
 
         bool EquipWeaponDirectOnce(RE::TESBoundObject* a_object, std::uint64_t a_instanceKey)
@@ -970,6 +950,14 @@ namespace Aozora::SWF
             return result;
         }
 
+        // Completion callbacks hold g_mutex. Snapshot takes the same lock.
+        void QueueSnapshotRefresh()
+        {
+            if (auto* tasks = F4SE::GetTaskInterface()) {
+                tasks->AddTask([] { FavoritesMenu::RefreshSnapshotIfOpen(); });
+            }
+        }
+
         void FinishWeaponSwitch(std::uint32_t a_serial, [[maybe_unused]] bool a_countUse)
         {
             if (!g_weaponSwitchActive || a_serial != g_weaponSwitchSerial) {
@@ -981,13 +969,13 @@ namespace Aozora::SWF
             const bool afterEquipped = IsTargetEquipped(formID, instanceKey);
             auto* player = RE::PlayerCharacter::GetSingleton();
             const bool afterDrawn = IsWeaponDrawn(player);
-            const bool success = shouldBeEquipped ?
-                (afterEquipped && afterDrawn) :
-                (!afterEquipped && !afterDrawn);
+            const bool success = shouldBeEquipped ? afterEquipped : (a_countUse && !afterEquipped);
+            Log("WEAPON_VERIFY equipped=" + std::to_string(afterEquipped) +
+                " drawn=" + std::to_string(afterDrawn) + " target=" + std::to_string(formID));
             const auto inventoryCount = InventoryCountForForm(
                 RE::TESForm::GetFormByID<RE::TESBoundObject>(formID));
             if (success) {
-                ++g_useCounts[g_weaponSwitchFavorite.formID];
+                RecordUse(formID, instanceKey);
             }
             Log("FAVORITE_ACTION_COMPLETE form=" + std::to_string(formID) +
                 " action=" + (shouldBeEquipped ? "EquipWeapon" : "UnequipWeapon") +
@@ -1010,7 +998,7 @@ namespace Aozora::SWF
             Log("weapon switch finished postEquipped=" + std::to_string(afterEquipped ? 1 : 0) +
                 " postDrawn=" + std::to_string(afterDrawn ? 1 : 0) +
                 " success=" + std::to_string(success ? 1 : 0));
-            FavoritesMenu::RefreshSnapshotIfOpen();
+            QueueSnapshotRefresh();
         }
 
         void ScheduleWeaponSwitch(std::uint32_t a_serial, std::uint32_t a_attempt);
@@ -1036,7 +1024,7 @@ namespace Aozora::SWF
                         // inventory stack is unequipped. Calling UnequipObject
                         // first can silently remove the weapon while it is
                         // still in the player's hands.
-                        if ((!g_weaponSwitchHolsterRequested || a_attempt % 4 == 0) &&
+                        if (!g_weaponSwitchHolsterRequested &&
                             state != RE::WEAPON_STATE::kWantToSheathe &&
                             state != RE::WEAPON_STATE::kSheathing) {
                             const bool result = player->SetWeaponState(RE::WEAPON_STATE::kWantToSheathe);
@@ -1097,11 +1085,8 @@ namespace Aozora::SWF
                 }
                 return;
             }
-            const bool targetEquipped = IsTargetEquipped(
-                g_weaponSwitchFavorite.formID, g_weaponSwitchFavorite.instanceKey);
-            if (!g_weaponSwitchEquipIssued ||
-                (!targetEquipped && a_attempt != 0 && a_attempt % 4 == 0)) {
-                if (!targetEquipped) {
+            if (!g_weaponSwitchEquipIssued) {
+                if (!IsTargetEquipped(g_weaponSwitchFavorite.formID, g_weaponSwitchFavorite.instanceKey)) {
                     const bool rawResult = EquipWeaponDirectOnce(object, g_weaponSwitchFavorite.instanceKey);
                     g_weaponSwitchRawResult = rawResult;
                 }
@@ -1109,18 +1094,6 @@ namespace Aozora::SWF
             }
 
             if (!IsTargetEquipped(g_weaponSwitchFavorite.formID, g_weaponSwitchFavorite.instanceKey)) {
-                if (const auto mismatch = FindEquippedInstance(object, g_weaponSwitchFavorite.instanceKey);
-                    mismatch.stack) {
-                    Log("weapon switch mismatch: another instance is equipped; aborting target switch");
-                    if (auto* manager = RE::ActorEquipManager::GetSingleton()) {
-                        RE::BGSObjectInstance wrongInstance(object,
-                            mismatch.item->GetInstanceData(mismatch.stackID));
-                        manager->UnequipObject(RE::PlayerCharacter::GetSingleton(), &wrongInstance, 1,
-                            nullptr, mismatch.stackID, false, true, true, true, nullptr);
-                    }
-                    FinishWeaponSwitch(a_serial, false);
-                    return;
-                }
                 if (a_attempt < MAX_WEAPON_SWITCH_ATTEMPTS) {
                     ScheduleWeaponSwitch(a_serial, a_attempt + 1);
                 } else {
@@ -1135,8 +1108,8 @@ namespace Aozora::SWF
             }
             const auto state = player->weaponState;
             if (state == RE::WEAPON_STATE::kSheathed) {
-                if (!g_weaponSwitchDrawRequested || a_attempt % 4 == 0) {
-                    if (!g_weaponSwitchDrawRequested && player->currentProcess) {
+                if (!g_weaponSwitchDrawRequested) {
+                    if (player->currentProcess) {
                         player->currentProcess->RequestLoadAnimationsForWeaponChange(*player);
                     }
                     const bool result = player->SetWeaponState(RE::WEAPON_STATE::kWantToDraw);
@@ -1217,11 +1190,12 @@ namespace Aozora::SWF
             bool a_rawResult,
             std::uint32_t a_attempt)
         {
-            std::thread([a_formID, a_instanceKey, a_shouldBeEquipped, a_rawResult, a_attempt] {
+            std::thread([a_formID, a_instanceKey, a_shouldBeEquipped, a_rawResult, a_attempt, generation = g_generation] {
                 Sleep(50);
                 if (auto* tasks = F4SE::GetTaskInterface()) {
-                    tasks->AddTask([a_formID, a_instanceKey, a_shouldBeEquipped, a_rawResult, a_attempt] {
+                    tasks->AddTask([a_formID, a_instanceKey, a_shouldBeEquipped, a_rawResult, a_attempt, generation] {
                         std::lock_guard lock(g_mutex);
+                        if (generation != g_generation) return;
                         CompleteArmorAction(a_formID, a_instanceKey, a_shouldBeEquipped, a_rawResult, a_attempt);
                     });
                 }
@@ -1254,50 +1228,71 @@ namespace Aozora::SWF
                 " inventoryCountAfter=" + std::to_string(inventoryCount) +
                 " success=" + std::to_string(success ? 1 : 0));
             if (success) {
-                ++g_useCounts[a_formID];
+                RecordUse(a_formID, a_instanceKey);
             }
-            FavoritesMenu::RefreshSnapshotIfOpen();
+            QueueSnapshotRefresh();
         }
 
-        void CompleteAlchemyAction(
-            std::uint32_t a_formID,
-            std::uint64_t a_instanceKey,
-            std::uint32_t a_beforeCount,
-            bool a_rawResult,
-            std::uint32_t a_attempt)
+        std::unordered_map<std::uint32_t, ConsumptionWindow> pendingUses;
+        bool pollQueued = false;
+
+        void ObserveUse(std::uint32_t form, std::uint32_t count)
         {
-            auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(a_formID);
-            if (!object) {
+            auto it = pendingUses.find(form);
+            if (it == pendingUses.end()) return;
+            auto& window = it->second;
+            auto* row = Archive::Lookup(g_favorites, g_generation, form, window.token);
+            if (!row) {
+                pendingUses.erase(it);
                 return;
             }
-            const auto afterCount = InventoryCountForForm(object);
-            const bool success = afterCount < a_beforeCount;
-            if (!success && a_attempt < 12) {
-                std::thread([a_formID, a_instanceKey, a_beforeCount, a_rawResult, a_attempt] {
-                    Sleep(50);
-                    if (auto* tasks = F4SE::GetTaskInterface()) {
-                        tasks->AddTask([a_formID, a_instanceKey, a_beforeCount, a_rawResult, a_attempt] {
-                            std::lock_guard lock(g_mutex);
-                            CompleteAlchemyAction(
-                                a_formID, a_instanceKey, a_beforeCount, a_rawResult, a_attempt + 1);
-                        });
-                    }
-                }).detach();
+            const auto before = window.previous;
+            const auto result = window.observe(count, GetTickCount64());
+            if (result.credited || result.expired) {
+                row->uses += (std::min)(result.credited, UINT32_MAX - row->uses);
+                Log("ALCH_ACTION_COMPLETE form=" + std::to_string(form) +
+                    " before=" + std::to_string(before) + " after=" + std::to_string(count) +
+                    " credited=" + std::to_string(result.credited) +
+                    " expired=" + std::to_string(result.expired) +
+                    " pending=" + std::to_string(window.deadlines.size()) +
+                    " uses=" + std::to_string(row->uses));
+                if (result.credited) QueueSnapshotRefresh();
+            }
+            if (window.deadlines.empty()) pendingUses.erase(it);
+        }
+
+        void SamplePendingUses()
+        {
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            if (!player || !player->inventoryList) {
+                pendingUses.clear();
                 return;
             }
-            Log("FAVORITE_ACTION_COMPLETE form=" + std::to_string(a_formID) +
-                " action=ConsumeAlchemy rawResult=" + std::to_string(a_rawResult ? 1 : 0) +
-                " inventoryCountBefore=" + std::to_string(a_beforeCount) +
-                " inventoryCountAfter=" + std::to_string(afterCount) +
-                " success=" + std::to_string(success ? 1 : 0));
-            Log("ALCH_ACTION_COMPLETE form=" + std::to_string(a_formID) +
-                " effect=unknown consumed=" + std::to_string(success ? 1 : 0) +
-                " animationTrace=not_tracked soundTrace=not_tracked"
-                " success=" + std::to_string(success ? 1 : 0));
-            if (success) {
-                ++g_useCounts[a_formID];
+            for (auto it = pendingUses.begin(); it != pendingUses.end();) {
+                const auto form = (it++)->first;
+                auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(form);
+                if (object) ObserveUse(form, InventoryCountForForm(object));
+                else pendingUses.erase(form);
             }
-            FavoritesMenu::RefreshSnapshotIfOpen();
+        }
+
+        // Only one timer across all outstanding actions. Read game state on the main thread.
+        void ScheduleUsePoll()
+        {
+            if (pollQueued || pendingUses.empty()) return;
+            pollQueued = true;
+            std::thread([generation = g_generation] {
+                Sleep(100);
+                if (auto* tasks = F4SE::GetTaskInterface()) {
+                    tasks->AddTask([generation] {
+                        std::lock_guard lock(g_mutex);
+                        if (generation != g_generation) return;
+                        pollQueued = false;
+                        SamplePendingUses();
+                        ScheduleUsePoll();
+                    });
+                }
+            }).detach();
         }
 
         std::string NameFor(RE::BGSInventoryItem& a_item, std::uint32_t a_stackID)
@@ -1462,170 +1457,36 @@ namespace Aozora::SWF
                 rhs.c_str(), static_cast<int>(rhs.size()), nullptr, nullptr, 0) - CSTR_EQUAL;
         }
 
-        std::uint64_t PreferredInstanceKey(std::uint32_t a_formID)
+        std::atomic_uint32_t workshopEpoch{0};
+        std::vector<Workshop::Row> workshopBefore;
+
+        std::vector<Workshop::Row> WorkshopRows()
         {
+            std::vector<Workshop::Row> rows;
             auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!player || !player->inventoryList) {
-                return 0;
-            }
+            if (!player || !player->inventoryList || g_favorites.empty()) return rows;
+            std::unordered_set<std::uint32_t> wanted;
+            for (const auto& fav : g_favorites) wanted.insert(fav.formID);
+            const RE::BSAutoReadLock lock(player->inventoryList->rwLock);
             for (auto& item : player->inventoryList->data) {
-                if (!item.object || item.object->GetFormID() != a_formID) {
-                    continue;
+                if (!item.object || !item.object->Is(RE::ENUM_FORM_ID::kWEAP) ||
+                    !wanted.contains(item.object->GetFormID())) continue;
+                std::uint32_t index = 0;
+                for (auto* p = item.stackData.get(); p; p = p->nextStack.get(), ++index) {
+                    rows.push_back({item.object->GetFormID(), InstanceKeyForStack(item, index),
+                        reinterpret_cast<std::uintptr_t>(p), reinterpret_cast<std::uintptr_t>(p->extra.get()),
+                        static_cast<std::int32_t>(p->GetCount())});
                 }
-                std::uint32_t stackID = 0;
-                for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
-                    if (stack->extra && stack->extra->IsFavorite()) {
-                        return InstanceKeyForStack(item, stackID);
-                    }
-                }
-                stackID = 0;
-                for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
-                    if (stack->IsEquipped()) {
-                        return InstanceKeyForStack(item, stackID);
-                    }
-                }
-                return InstanceKeyForStack(item, 0);
             }
-            return 0;
+            return rows;
         }
 
         void RebuildIndex()
         {
             g_index.clear();
-            g_nextAddOrder = 1;
             for (std::size_t i = 0; i < g_favorites.size(); ++i) {
-                g_index[{ g_favorites[i].formID, g_favorites[i].instanceKey }] = i;
-                g_nextAddOrder = std::max(g_nextAddOrder, g_favorites[i].addOrder + 1);
-            }
-        }
-
-        void ClearVanillaSlots()
-        {
-            if (auto* manager = RE::FavoritesManager::GetSingleton()) {
-                for (auto& object : manager->storedFavTypes) {
-                    object = nullptr;
-                }
-                manager->ClearCurrentAmmoCount();
-            }
-        }
-
-        bool ClearFavoriteExtra(RE::ExtraDataList* a_extra)
-        {
-            if (!a_extra) {
-                return false;
-            }
-            bool changed = false;
-            if (a_extra->GetByType<RE::ExtraFavorite>()) {
-                if (auto* favorite = a_extra->GetByType<RE::ExtraFavorite>()) {
-                    favorite->quickkeyIndex = -1;
-                }
-                changed = a_extra->ClearFavorite() || changed;
-            }
-            if (a_extra->GetByType<RE::ExtraFavorite>()) {
-                changed = static_cast<bool>(a_extra->RemoveExtra(RE::EXTRA_DATA_TYPE::kFavorite)) || changed;
-            }
-            if (a_extra->IsFavorite()) {
-                changed = a_extra->ClearFavorite() || changed;
-            }
-            return changed;
-        }
-
-        void NotifyFavoriteChanged(RE::BGSInventoryItem* a_item)
-        {
-            if (!a_item) {
-                return;
-            }
-            auto* inventory = RE::BGSInventoryInterface::GetSingleton();
-            if (!inventory) {
-                return;
-            }
-            auto* source = reinterpret_cast<RE::BSTEventSource<RE::InventoryInterface::FavoriteChangedEvent>*>(
-                reinterpret_cast<std::uintptr_t>(inventory) + 0x60);
-            RE::InventoryInterface::FavoriteChangedEvent event;
-            event.itemAffected = a_item;
-            source->Notify(event);
-        }
-
-        void QueueFavoriteMenusRefresh()
-        {
-            auto refresh = [] {
-                if (auto* queue = RE::UIMessageQueue::GetSingleton()) {
-                    queue->AddMessage(RE::BSFixedString("PipboyMenu"),
-                        RE::UI_MESSAGE_TYPE::kInventoryUpdate);
-                    queue->AddMessage(RE::BSFixedString("FavoritesMenu"),
-                        RE::UI_MESSAGE_TYPE::kInventoryUpdate);
-                }
-            };
-            if (auto* tasks = F4SE::GetTaskInterface()) {
-                tasks->AddUITask(std::move(refresh));
-            } else {
-                refresh();
-            }
-        }
-
-        void QueueFavoriteChangedNotifications(
-            std::vector<std::uint32_t> a_formIDs)
-        {
-            if (a_formIDs.empty()) {
-                return;
-            }
-            auto notify = [formIDs = std::move(a_formIDs)] {
-                auto* player = RE::PlayerCharacter::GetSingleton();
-                if (!player || !player->inventoryList) {
-                    return;
-                }
-                const auto wasInternal = g_internalFavoriteUpdate.exchange(true);
-                for (const auto formID : formIDs) {
-                    for (auto& item : player->inventoryList->data) {
-                        if (item.object && item.object->GetFormID() == formID) {
-                            NotifyFavoriteChanged(std::addressof(item));
-                            break;
-                        }
-                    }
-                }
-                g_internalFavoriteUpdate = wasInternal;
-            };
-            if (auto* tasks = F4SE::GetTaskInterface()) {
-                // Run after the store mutation has released g_mutex. The
-                // Pip-Boy data sink can then rebuild FavoritesList without
-                // recursively entering our FavoriteChangedSink.
-                tasks->AddTask(std::move(notify));
-            } else {
-                notify();
-            }
-        }
-
-        void QueueDirectPipboyRefresh(std::uint32_t a_formID)
-        {
-            Log("PIPBOY_DIRECT_REFRESH form=" + std::to_string(a_formID) +
-                " requested=1");
-            auto refresh = [a_formID] {
-                auto* player = RE::PlayerCharacter::GetSingleton();
-                RE::BGSInventoryItem* affected = nullptr;
-                if (player && player->inventoryList) {
-                    for (auto& item : player->inventoryList->data) {
-                        if (item.object && item.object->GetFormID() == a_formID) {
-                            affected = std::addressof(item);
-                            break;
-                        }
-                    }
-                }
-                if (!affected) {
-                    Log("PIPBOY_DIRECT_REFRESH form=" + std::to_string(a_formID) +
-                        " result=failed");
-                    return;
-                }
-                const auto wasInternal = g_internalFavoriteUpdate.exchange(true);
-                NotifyFavoriteChanged(affected);
-                g_internalFavoriteUpdate = wasInternal;
-                QueueFavoriteMenusRefresh();
-                Log("PIPBOY_DIRECT_REFRESH form=" + std::to_string(a_formID) +
-                    " result=success");
-            };
-            if (auto* tasks = F4SE::GetTaskInterface()) {
-                tasks->AddTask(std::move(refresh));
-            } else {
-                refresh();
+                const auto& row = g_favorites[i];
+                if (row.formID) g_index[{row.formID, row.instanceKey}] = i;
             }
         }
 
@@ -1637,21 +1498,6 @@ namespace Aozora::SWF
             g_initialized = true;
         }
 
-        StoredFavorite* Find(std::uint32_t a_formID, std::uint64_t a_instanceKey)
-        {
-            auto found = g_index.find({ a_formID, a_instanceKey });
-            if (found != g_index.end() && found->second < g_favorites.size()) {
-                return std::addressof(g_favorites[found->second]);
-            }
-            for (auto& entry : g_favorites) {
-                if (entry.formID == a_formID &&
-                    (a_instanceKey == 0 || entry.instanceKey == 0)) {
-                    return std::addressof(entry);
-                }
-            }
-            return nullptr;
-        }
-
         StoredFavorite* FindExact(std::uint32_t a_formID, std::uint64_t a_instanceKey)
         {
             const auto found = g_index.find({ a_formID, a_instanceKey });
@@ -1661,488 +1507,158 @@ namespace Aozora::SWF
             return nullptr;
         }
 
-        StoredFavorite* FindOnlyFavoriteForForm(std::uint32_t a_formID)
+        // Live actions carry a generation and persistent favorite ID. The legacy
+        // Scaleform string field transports this opaque token, never a stack index.
+        std::uint64_t ActionID(const StoredFavorite& row)
         {
-            StoredFavorite* only = nullptr;
-            for (auto& entry : g_favorites) {
-                if (entry.formID != a_formID) {
-                    continue;
-                }
-                if (only) {
-                    // Do not turn a same-form multi-instance inventory into
-                    // a guessed selection. The caller must use the game's
-                    // exact resolver in that case.
-                    return nullptr;
-                }
-                only = std::addressof(entry);
-            }
-            return only;
+            return Archive::Token(g_generation, row.id);
         }
 
-        bool EnsureCustomFavoriteMarker(InventoryRef a_selected)
+        StoredFavorite* FindRecord(std::uint32_t form, std::uint64_t token)
         {
-            if (!a_selected.item || !a_selected.item->object || !a_selected.stack) {
-                return false;
-            }
-            // A stack created by a weapon split can have no ExtraDataList yet.
-            // Allocate it on the game thread before adding the marker so the
-            // Pip-Boy can display the same favorite glyph without asking the
-            // vanilla FavoritesManager to allocate a temporary slot.
-            if (!a_selected.stack->extra) {
-                a_selected.stack->extra.reset(new RE::ExtraDataList());
-            }
-            if (!a_selected.stack->extra) {
-                return false;
-            }
-            if (auto* favorite = a_selected.stack->extra->GetByType<RE::ExtraFavorite>()) {
-                favorite->quickkeyIndex = -1;
+            if (!token) return form ? FindExact(form, 0) : nullptr; // Form-only Papyrus API
+            return Archive::Lookup(g_favorites, g_generation, form, token);
+        }
+
+        void Remember(StoredFavorite& row, RE::TESBoundObject* object, const InventoryRef& selected)
+        {
+            if (!object || !selected.item || !selected.stack) return;
+            row.type = TypeFor(object);
+            const auto name = NameFor(*selected.item, selected.stackID);
+            if (!name.empty()) row.name = name;
+            row.category = FallbackIconCategory(object, row.name);
+            // Resolve icons from the active UI at display time, including existing saves.
+        }
+
+        void InitializeRecord(StoredFavorite& row)
+        {
+            if (auto* source = Owner(row.formID)) {
+                row.plugin = source->GetFilename();
+                row.local = row.formID & ((row.formID >> 24) == 0xfe ? 0xfffu : 0xffffffu);
             } else {
-                a_selected.stack->extra->SetFavorite(static_cast<char>(-1));
+                row.local = row.formID;
             }
-            return a_selected.stack->extra->IsFavorite();
+            auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(row.formID);
+            row.type = TypeFor(object);
+            Remember(row, object, FindInventoryStack(object, row.instanceKey));
         }
 
-        bool ClearCustomFavoriteMarker(InventoryRef a_selected)
+        struct LiveFavorite
         {
-            return a_selected.stack && a_selected.stack->extra &&
-                ClearFavoriteExtra(a_selected.stack->extra.get());
-        }
-
-        bool IsFavoriteMarkerPresent(InventoryRef a_selected)
-        {
-            return a_selected.stack && a_selected.stack->extra &&
-                a_selected.stack->extra->IsFavorite();
-        }
-
-        InventoryRef FindStackByID(std::uint32_t a_formID, std::uint32_t a_stackID)
-        {
-            InventoryRef result;
-            auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!player || !player->inventoryList) {
-                return result;
-            }
-            for (auto& item : player->inventoryList->data) {
-                if (!item.object || item.object->GetFormID() != a_formID) {
-                    continue;
-                }
-                auto* stack = item.stackData.get();
-                for (std::uint32_t index = 0; stack && index < a_stackID; ++index) {
-                    stack = stack->nextStack.get();
-                }
-                if (stack) {
-                    result = { std::addressof(item), stack, a_stackID };
-                }
-                break;
-            }
-            return result;
-        }
-
-        bool HasMoreThanOneStack(std::uint32_t a_formID)
-        {
-            auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!player || !player->inventoryList) {
-                return false;
-            }
-            for (auto& item : player->inventoryList->data) {
-                if (!item.object || item.object->GetFormID() != a_formID) {
-                    continue;
-                }
-                return item.stackData && item.stackData->nextStack;
-            }
-            return false;
-        }
-
-        InventoryRef FindMarkedStackForSlot(std::int8_t a_slot)
-        {
-            InventoryRef result;
-            auto* player = RE::PlayerCharacter::GetSingleton();
-            if (!player || !player->inventoryList) {
-                return result;
-            }
-            for (auto& item : player->inventoryList->data) {
-                if (!item.object) {
-                    continue;
-                }
-                std::uint32_t stackID = 0;
-                for (auto* stack = item.stackData.get(); stack;
-                    stack = stack->nextStack.get(), ++stackID) {
-                    const auto* favorite = stack->extra ?
-                        stack->extra->GetByType<RE::ExtraFavorite>() : nullptr;
-                    if (favorite && favorite->quickkeyIndex == a_slot) {
-                        return { std::addressof(item), stack, stackID };
-                    }
-                }
-            }
-            return result;
-        }
-
-        StoredFavorite* FindFavoriteForSelectedStack(
-            std::uint32_t a_formID,
-            std::uint64_t a_instanceKey,
-            InventoryRef a_selected)
-        {
-            if (auto* exact = FindExact(a_formID, a_instanceKey)) {
-                return exact;
-            }
-
-            StoredFavorite* onlyFavorite = nullptr;
-            for (auto& entry : g_favorites) {
-                if (entry.formID != a_formID) {
-                    continue;
-                }
-                if (onlyFavorite) {
-                    // Multiple same-form favorites require the exact instance
-                    // key. Never guess which modified weapon/armor was chosen.
-                    return nullptr;
-                }
-                onlyFavorite = std::addressof(entry);
-            }
-            if (!onlyFavorite) {
-                return nullptr;
-            }
-
-            const auto* marker = a_selected.stack && a_selected.stack->extra ?
-                a_selected.stack->extra->GetByType<RE::ExtraFavorite>() : nullptr;
-            const bool selectedIsCustomFavorite = marker && marker->quickkeyIndex == -1;
-            if (!HasMoreThanOneStack(a_formID) || selectedIsCustomFavorite) {
-                if (onlyFavorite->instanceKey != a_instanceKey) {
-                    onlyFavorite->instanceKey = a_instanceKey;
-                    RebuildIndex();
-                    Log("PIPBOY identity repaired for unique selected stack form=" +
-                        std::to_string(a_formID));
-                }
-                return onlyFavorite;
-            }
-            return nullptr;
-        }
-
-        bool SetPipboyQuickkeyForSelection(
-            std::uint32_t a_selectedIndex,
-            std::int32_t a_slot)
-        {
-            auto* ui = RE::UI::GetSingleton();
-            if (!ui || !ui->GetMenuOpen<RE::PipboyMenu>()) {
-                return false;
-            }
-            auto pipboy = ui->GetMenu<RE::PipboyMenu>();
-            if (!pipboy) {
-                return false;
-            }
-            // This is the game's own selected-row resolver. We call it only
-            // after the native Pip-Boy hook has consumed the Q/Favorite event;
-            // no vanilla favorites page is shown and the resulting slot is
-            // cleared immediately below.
-            ExtendInternalFavoriteUpdate(250);
-            const auto wasInternal = g_internalFavoriteUpdate.exchange(true);
-            pipboy->inventoryMenuObj.SetQuickkey(
-                static_cast<int>(a_selectedIndex), static_cast<int>(a_slot));
-            g_internalFavoriteUpdate = wasInternal;
-            return true;
-        }
-
-        void UpgradeLegacyInstanceKeysUnlocked()
-        {
-            // FAV2 v1 records only carried a form ID. Resolve those records
-            // once, while the inventory and its ExtraFavorite markers are
-            // available, so later activation can require an exact identity.
-            std::vector<StoredFavorite> splitEntries;
-            bool changed = false;
-            for (auto& legacy : g_favorites) {
-                if (legacy.instanceKey != 0) {
-                    continue;
-                }
-                auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(legacy.formID);
-                if (!object || (!object->Is(RE::ENUM_FORM_ID::kWEAP) &&
-                    !object->Is(RE::ENUM_FORM_ID::kARMO))) {
-                    continue;
-                }
-
-                std::vector<std::uint64_t> marked;
-                if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->inventoryList) {
-                    for (auto& item : player->inventoryList->data) {
-                        if (!item.object || item.object->GetFormID() != legacy.formID) {
-                            continue;
-                        }
-                        std::uint32_t stackID = 0;
-                        for (auto* stack = item.stackData.get(); stack;
-                            stack = stack->nextStack.get(), ++stackID) {
-                            const auto* favorite = stack->extra ?
-                                stack->extra->GetByType<RE::ExtraFavorite>() : nullptr;
-                            if (!favorite || favorite->quickkeyIndex != -1) {
-                                continue;
-                            }
-                            const auto key = InstanceKeyForStack(item, stackID);
-                            if (std::find(marked.begin(), marked.end(), key) == marked.end()) {
-                                marked.push_back(key);
-                            }
-                        }
-                    }
-                }
-
-                if (!marked.empty()) {
-                    legacy.instanceKey = marked.front();
-                    changed = true;
-                    for (std::size_t index = 1; index < marked.size(); ++index) {
-                        auto split = legacy;
-                        split.instanceKey = marked[index];
-                        split.hotkeySlot = QUICKKEY_NONE;
-                        split.addOrder = g_nextAddOrder++;
-                        splitEntries.push_back(split);
-                    }
-                } else if (const auto preferred = PreferredInstanceKey(legacy.formID); preferred != 0) {
-                    legacy.instanceKey = preferred;
-                    changed = true;
-                }
-            }
-            if (!splitEntries.empty()) {
-                g_favorites.insert(g_favorites.end(), splitEntries.begin(), splitEntries.end());
-                changed = true;
-            }
-            if (changed) {
-                RebuildIndex();
-                Log("LEGACY_INSTANCE_UPGRADE resolved=" + std::to_string(g_favorites.size()));
-            }
-        }
-
-        void MigrateLegacyMarkersUnlocked()
-        {
-            if (g_legacyMarkerMigrationAttempted || !g_favorites.empty()) {
-                return;
-            }
-            g_legacyMarkerMigrationAttempted = true;
-            std::uint32_t migrated = 0;
-            if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->inventoryList) {
-                for (auto& item : player->inventoryList->data) {
-                    if (!item.object) {
-                        continue;
-                    }
-                    std::uint32_t stackID = 0;
-                    for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
-                        auto* favorite = stack->extra ? stack->extra->GetByType<RE::ExtraFavorite>() : nullptr;
-                        // Prisma 2.x normalized its custom entries to -1 after
-                        // detaching them from the vanilla 12-slot manager.
-                        // Vanilla slots retain a concrete 0..11 index and are
-                        // deliberately discarded instead of imported.
-                        if (!favorite || favorite->quickkeyIndex != -1) {
-                            continue;
-                        }
-                        const Identity identity{ item.object->GetFormID(), InstanceKeyForStack(item, stackID) };
-                        if (g_index.find(identity) == g_index.end()) {
-                            g_index[identity] = g_favorites.size();
-                            g_favorites.push_back({ item.object->GetFormID(), identity.instanceKey,
-                                QUICKKEY_NONE, g_nextAddOrder++ });
-                            ++migrated;
-                        }
-                    }
-                }
-            }
-            if (migrated) {
-                RebuildIndex();
-                Log("LEGACY_MARKER_MIGRATION migrated=" + std::to_string(migrated));
-            } else {
-                Log("LEGACY_MARKER_MIGRATION migrated=0");
-            }
-        }
-
-        void ClearVanillaFavoritesUnlocked()
-        {
-            ExtendInternalFavoriteUpdate();
-            const auto wasInternal = g_internalFavoriteUpdate.exchange(true);
-            std::uint32_t clearedMarkers = 0;
-            std::uint32_t restoredCustomMarkers = 0;
-            std::vector<RE::BGSInventoryItem*> changedItems;
-            if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->inventoryList) {
-                for (auto& item : player->inventoryList->data) {
-                    if (!item.object) {
-                        continue;
-                    }
-                    std::uint32_t stackID = 0;
-                    for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++stackID) {
-                        const auto key = InstanceKeyForStack(item, stackID);
-                        auto* stored = key != 0 ? FindExact(item.object->GetFormID(), key) :
-                            Find(item.object->GetFormID(), key);
-                        if (stored) {
-                            if (!stack->extra) {
-                                stack->extra.reset(new RE::ExtraDataList());
-                                if (!stack->extra) {
-                                    continue;
-                                }
-                            }
-                            auto* favorite = stack->extra->GetByType<RE::ExtraFavorite>();
-                            bool changed = false;
-                            if (!favorite) {
-                                stack->extra->SetFavorite(static_cast<char>(-1));
-                                changed = true;
-                            } else if (favorite->quickkeyIndex != -1) {
-                                favorite->quickkeyIndex = -1;
-                                changed = true;
-                            }
-                            ++restoredCustomMarkers;
-                            if (changed && std::find(changedItems.begin(), changedItems.end(), &item) == changedItems.end()) {
-                                changedItems.push_back(&item);
-                            }
-                        } else if (stack->extra && stack->extra->GetByType<RE::ExtraFavorite>() &&
-                            ClearFavoriteExtra(stack->extra.get())) {
-                            ++clearedMarkers;
-                            if (std::find(changedItems.begin(), changedItems.end(), &item) == changedItems.end()) {
-                                changedItems.push_back(&item);
-                            }
-                        }
-                    }
-                }
-            }
-            g_internalFavoriteUpdate = wasInternal;
-            ClearVanillaSlots();
-            std::vector<std::uint32_t> changedForms;
-            changedForms.reserve(changedItems.size());
-            for (auto* item : changedItems) {
-                if (!item || !item->object) {
-                    continue;
-                }
-                const auto formID = item->object->GetFormID();
-                if (std::find(changedForms.begin(), changedForms.end(), formID) == changedForms.end()) {
-                    changedForms.push_back(formID);
-                }
-            }
-            QueueFavoriteChangedNotifications(std::move(changedForms));
-            // Always refresh both vanilla views after clearing. A marker can
-            // already be normalized to -1 by the favorite-change sink while
-            // FavoritesManager still holds a stale object pointer; relying
-            // only on changedItems would leave the old wheel icon visible.
-            QueueFavoriteMenusRefresh();
-            Log("vanilla favorites cleared markers=" + std::to_string(clearedMarkers) +
-                " restored-custom-markers=" + std::to_string(restoredCustomMarkers) +
-                " refreshed-items=" + std::to_string(changedItems.size()));
-        }
-
-        class FavoriteChangedSink final :
-            public RE::BSTEventSink<RE::InventoryInterface::FavoriteChangedEvent>
-        {
-        public:
-            RE::BSEventNotifyControl ProcessEvent(
-                const RE::InventoryInterface::FavoriteChangedEvent& a_event,
-                RE::BSTEventSource<RE::InventoryInterface::FavoriteChangedEvent>*) override
-            {
-                if (!a_event.itemAffected || !a_event.itemAffected->object) {
-                    return RE::BSEventNotifyControl::kContinue;
-                }
-                const auto formID = a_event.itemAffected->object->GetFormID();
-                if (g_internalFavoriteUpdate.load() ||
-                    GetTickCount64() < g_internalFavoriteUpdateUntil.load()) {
-                    Log("PIPBOY_FAVORITE_EVENT ignored=internal form=" + std::to_string(formID));
-                    return RE::BSEventNotifyControl::kContinue;
-                }
-                // Outside an active transaction the Aozora store is the
-                // authority. A vanilla change must not create/remove store
-                // entries or assign a permanent hotkey. Reapply the Store
-                // state only as a display mirror, so a vanilla number key
-                // cannot leave a stale marker in the Pip-Boy.
-                if (auto* ui = RE::UI::GetSingleton(); ui &&
-                    ui->GetMenuOpen(RE::BSFixedString("PipboyMenu"))) {
-                    Log("PIPBOY_QUICKKEY_LEAK form=" + std::to_string(formID));
-                }
-                Log("PIPBOY_FAVORITE_EVENT ignored=outside-transaction form=" +
-                    std::to_string(formID) + " action=display-mirror");
-                if (auto* tasks = F4SE::GetTaskInterface()) {
-                    tasks->AddTask([] { ClearVanillaFavorites(); });
-                } else {
-                    ClearVanillaFavorites();
-                }
-                return RE::BSEventNotifyControl::kContinue;
-            }
+            RE::TESBoundObject* object{};
+            InventoryRef selected{};
+            std::uint32_t count{};
+            Archive::Status status{Archive::Status::Missing};
         };
 
-        FavoriteChangedSink g_favoriteChangedSink;
-        bool g_favoriteChangedSinkRegistered{ false };
-
-        void SetTemporaryFavoriteMarker(RE::TESBoundObject* a_object, std::uint64_t a_instanceKey,
-            std::uint32_t a_slot)
+        LiveFavorite ResolveRecord(const StoredFavorite& row)
         {
-            if (!a_object || a_slot >= 12) {
-                return;
-            }
-            const auto selected = FindInventoryStack(a_object, a_instanceKey);
-            if (!selected.stack) {
-                return;
-            }
-            if (!selected.stack->extra) {
-                selected.stack->extra.reset(new RE::ExtraDataList());
-            }
-            if (!selected.stack->extra) {
-                return;
-            }
-            if (auto* favorite = selected.stack->extra->GetByType<RE::ExtraFavorite>()) {
-                favorite->quickkeyIndex = static_cast<std::int8_t>(a_slot);
-            } else {
-                selected.stack->extra->SetFavorite(static_cast<char>(a_slot));
-            }
+            LiveFavorite live;
+            if (!row.formID) return live;
+            live.object = RE::TESForm::GetFormByID<RE::TESBoundObject>(row.formID);
+            if (!live.object || TypeFor(live.object) != row.type) return live;
+            live.selected = FindInventoryStack(live.object, row.instanceKey);
+            const bool aid = row.type == "ALCH";
+            const auto total = aid || !live.selected.stack ? InventoryCountForForm(live.object) :
+                live.selected.total;
+            live.status = Archive::Classify(true, aid, live.selected.stack && total, total);
+            if (live.status == Archive::Status::Ready) live.count = total;
+            return live;
         }
 
-        InventoryRef ResolvePipboyFavoriteSelection(std::uint32_t a_selectedIndex)
+        const char* HudText(const wchar_t* key)
         {
-            std::uint32_t formID = 0;
-            std::uint32_t stackID = 0xFFFFFFFFu;
-            const bool nativeResolved = ResolvePipboySelectionByIndex(
-                a_selectedIndex, formID, stackID);
-            InventoryRef selected;
-            if (nativeResolved) {
-                selected = FindStackByID(formID, stackID);
-            }
-            if ((!selected.item || !selected.stack) && formID != 0) {
-                if (auto* only = FindOnlyFavoriteForForm(formID); only) {
-                    selected = FindInventoryStack(
-                        RE::TESForm::GetFormByID<RE::TESBoundObject>(formID),
-                        only->instanceKey);
-                } else if (!HasMoreThanOneStack(formID)) {
-                    selected = FindStackByID(formID, 0);
-                }
-            }
-            if (selected.item && selected.stack && selected.item->object) {
-                return selected;
-            }
-
-            // Last-resort exact resolver for new/split items. This probe is
-            // internal and is cleared before the Store operation; it never
-            // opens or delegates to the vanilla FavoritesMenu.
-            if (!SetPipboyQuickkeyForSelection(a_selectedIndex, 0)) {
-                Log("PIPBOY_Q resolve-failed=selection-unavailable");
-                return {};
-            }
-            selected = FindMarkedStackForSlot(0);
-            if (!selected.item || !selected.stack || !selected.item->object) {
-                ClearVanillaSlots();
-                Log("PIPBOY_Q resolve-failed=probe-marker-missing");
-                return {};
-            }
-            const auto wasInternal = g_internalFavoriteUpdate.exchange(true);
-            ClearFavoriteExtra(selected.stack->extra.get());
-            if (auto* manager = RE::FavoritesManager::GetSingleton();
-                manager && manager->storedFavTypes[0] == selected.item->object) {
-                manager->storedFavTypes[0] = nullptr;
-                manager->ClearCurrentAmmoCount();
-            }
-            g_internalFavoriteUpdate = wasInternal;
-            return selected;
-        }
-
-        void ClearTemporarySlot(std::uint32_t a_slot, RE::TESBoundObject* a_object)
-        {
-            std::thread([a_slot, a_object] {
-                Sleep(600);
-                if (auto* tasks = F4SE::GetTaskInterface()) {
-                    tasks->AddTask([a_slot, a_object] {
-                        std::lock_guard lock(g_mutex);
-                        auto* manager = RE::FavoritesManager::GetSingleton();
-                        if (manager && a_slot < 12 &&
-                            manager->storedFavTypes[a_slot] == a_object) {
-                            manager->storedFavTypes[a_slot] = nullptr;
-                            manager->ClearCurrentAmmoCount();
+            // HUD quickkeys work even before the first Scaleform menu loads its translations.
+            static const auto messages = [] {
+                std::unordered_map<std::wstring, std::string> strings{
+                    {L"$AOZORA_HUD_HOTKEY", "Aozora: Hotkey updated."},
+                    {L"$AOZORA_HUD_FAVORITES", "Aozora: Favorites updated."},
+                    {L"$AOZORA_HUD_INVALID", "Aozora: Cannot identify or use this item."},
+                    {L"$AOZORA_ITEM_EMPTY", "You have none of this item left."},
+                    {L"$AOZORA_ITEM_AWAY", "This equipment is not in your inventory."},
+                    {L"$AOZORA_ITEM_UNCERTAIN", "Cannot identify this item. Remove the favorite and add it again."},
+                    {L"$AOZORA_ITEM_UNAVAILABLE", "This favorite is unavailable."}
+                };
+                std::ifstream file("Data/Interface/Translations/AozoraFavorites_en.txt", std::ios::binary);
+                std::uint16_t bom{};
+                if (!file.read(reinterpret_cast<char*>(&bom), 2) || bom != 0xfeff) return strings;
+                std::wstring line;
+                wchar_t ch{};
+                while (file.read(reinterpret_cast<char*>(&ch), sizeof(ch))) {
+                    if (ch != L'\n') {
+                        if (ch != L'\r' && line.size() < 2048) line.push_back(ch);
+                        continue;
+                    }
+                    const auto tab = line.find(L'\t');
+                    if (tab != std::wstring::npos && tab + 1 < line.size()) {
+                        const auto it = strings.find(line.substr(0, tab));
+                        if (it != strings.end()) {
+                            char text[1024]{};
+                            if (WideCharToMultiByte(CP_UTF8, 0, line.c_str() + tab + 1, -1,
+                                    text, sizeof(text), nullptr, nullptr) > 1) it->second = text;
                         }
-                        ClearVanillaFavoritesUnlocked();
-                    });
+                    }
+                    line.clear();
                 }
-            }).detach();
+                return strings;
+            }();
+            return messages.at(key).c_str();
         }
+
+        void NotifyUnavailable(Archive::Status status)
+        {
+            const wchar_t* key = L"$AOZORA_ITEM_UNAVAILABLE";
+            if (status == Archive::Status::Empty) key = L"$AOZORA_ITEM_EMPTY";
+            if (status == Archive::Status::Away) key = L"$AOZORA_ITEM_AWAY";
+            if (status == Archive::Status::Uncertain) key = L"$AOZORA_ITEM_UNCERTAIN";
+            RE::SendHUDMessage::ShowHUDMessage(HudText(key), nullptr, false, false);
+        }
+
+        void ResetStore()
+        {
+            ++g_generation;
+            pendingUses.clear();
+            pollQueued = false;
+            ++workshopEpoch;
+            workshopBefore.clear();
+            g_favorites.clear();
+            groupedIDs.clear();
+            g_index.clear();
+            g_fileHashes.clear();
+            g_nextAddOrder = 1;
+            g_initialized = false;
+            ++g_weaponSwitchSerial;
+            g_weaponSwitchActive = false;
+        }
+
+        std::uint32_t RestoreForm(const StoredFavorite& row, const F4SE::SerializationInterface* io)
+        {
+            std::uint32_t form = 0;
+            if (!row.plugin.empty()) {
+                auto* data = RE::TESDataHandler::GetSingleton();
+                if (!data) return 0;
+                if (auto* file = data->LookupLoadedModByName(row.plugin)) {
+                    if (file->GetCompileIndex() >= 0xfe) return 0;
+                    form = (static_cast<std::uint32_t>(file->GetCompileIndex()) << 24) | row.local;
+                } else if (auto* light = data->LookupLoadedLightModByName(row.plugin)) {
+                    if (row.local > 0xfff || light->GetSmallFileCompileIndex() > 0xfff) return 0;
+                    form = 0xfe000000u | (static_cast<std::uint32_t>(light->GetSmallFileCompileIndex()) << 12) | row.local;
+                }
+            } else if ((row.local >> 24) == 0xff) {
+                if (auto resolved = io->ResolveFormID(row.local); resolved) form = *resolved;
+            }
+            auto* object = form ? RE::TESForm::GetFormByID<RE::TESBoundObject>(form) : nullptr;
+            return object && TypeFor(object) == row.type ? form : 0;
+        }
+
+    }
+
+    void NotifyPipboyAction(bool applied, bool hotkey)
+    {
+        if (applied && !ReadShowUpdateNotifications()) return;
+        const auto* key = !applied ? L"$AOZORA_HUD_INVALID" :
+            (hotkey ? L"$AOZORA_HUD_HOTKEY" : L"$AOZORA_HUD_FAVORITES");
+        RE::SendHUDMessage::ShowHUDMessage(HudText(key), nullptr, !applied, false);
     }
 
     void InstallAlchemyActionTraceHook()
@@ -2210,132 +1726,160 @@ namespace Aozora::SWF
         }
     }
 
+    void QueueWorkshopBoundary(bool opening)
+    {
+        auto* tasks = F4SE::GetTaskInterface();
+        if (!tasks) return;
+        const auto epoch = workshopEpoch.load();
+        tasks->AddTask([opening, epoch] {
+            std::lock_guard lock(g_mutex);
+            if (epoch != workshopEpoch.load()) return;
+            if (opening) {
+                workshopBefore = WorkshopRows();
+                Log("WORKSHOP begin stacks=" + std::to_string(workshopBefore.size()));
+                return;
+            }
+            if (workshopBefore.empty()) return;
+            const auto after = WorkshopRows();
+            unsigned changed = 0;
+            // Only rebind existing singletons. Split copies require an explicit favorite.
+            for (auto& fav : g_favorites) {
+                const auto next = Workshop::Successor(workshopBefore, after, fav.formID, fav.instanceKey);
+                if (!next || FindExact(fav.formID, next)) continue;
+                fav.instanceKey = next;
+                InitializeRecord(fav);
+                ++changed;
+            }
+            workshopBefore.clear();
+            if (changed) RebuildIndex();
+            Log("WORKSHOP end updated=" + std::to_string(changed) +
+                " rows=" + std::to_string(g_favorites.size()));
+        });
+    }
+
     void InitializeStore()
     {
         std::lock_guard lock(g_mutex);
         EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
-        MigrateLegacyMarkersUnlocked();
-        ClearVanillaFavoritesUnlocked();
     }
 
     void RefreshStore()
     {
         std::lock_guard lock(g_mutex);
         EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
     }
 
-    void ClearVanillaFavorites()
+    // Test 1: observe engine IDs independently of the legacy favorite keys.
+    // Capture once per actual menu opening, even when there are no favorites.
+    void CaptureWeaponIdentity()
     {
-        std::lock_guard lock(g_mutex);
-        EnsureInitialized();
-        MigrateLegacyMarkersUnlocked();
-        ClearVanillaFavoritesUnlocked();
-    }
-
-    void RegisterFavoriteChangeSink()
-    {
-        std::lock_guard lock(g_mutex);
-        if (g_favoriteChangedSinkRegistered) {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player || !player->inventoryList) {
             return;
         }
-        auto* inventory = RE::BGSInventoryInterface::GetSingleton();
-        if (!inventory) {
-            Log("favorite change sink waiting for inventory interface");
+        std::ofstream out("Data/F4SE/Plugins/AozoraFavoritesIdentity.log", std::ios::app);
+        if (!out) {
+            REX::INFO("[AozoraFavorites] Cannot write identity trace");
             return;
         }
-        auto* source = reinterpret_cast<RE::BSTEventSource<RE::InventoryInterface::FavoriteChangedEvent>*>(
-            reinterpret_cast<std::uintptr_t>(inventory) + 0x60);
-        source->RegisterSink(std::addressof(g_favoriteChangedSink));
-        g_favoriteChangedSinkRegistered = true;
-        Log("favorite change sink registered for independent store sync");
-    }
-
-    std::vector<FavoriteSnapshotEntry> Snapshot()
-    {
-        std::lock_guard lock(g_mutex);
-        EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
-        MigrateLegacyMarkersUnlocked();
-        std::vector<FavoriteSnapshotEntry> result;
-        result.reserve(g_favorites.size());
-        std::sort(g_favorites.begin(), g_favorites.end(),
-            [](const StoredFavorite& a_lhs, const StoredFavorite& a_rhs) {
-                return a_lhs.addOrder < a_rhs.addOrder;
-            });
-        RebuildIndex();
-        std::unordered_map<std::uint32_t, std::uint32_t> favoriteCounts;
-        for (const auto& stored : g_favorites) {
-            ++favoriteCounts[stored.formID];
-        }
-        bool instanceKeysRepaired = false;
-        std::size_t equippedCount = 0;
-        for (auto& stored : g_favorites) {
-            auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(stored.formID);
-            if (!object) {
+        out << "BEGIN 1.1.0 tick=" << GetTickCount64() << '\n';
+        for (auto& item : player->inventoryList->data) {
+            if (!item.object || !item.object->Is(RE::ENUM_FORM_ID::kWEAP)) {
                 continue;
             }
+            std::uint32_t index = 0;
+            for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++index) {
+                const auto* uid = stack->extra ? stack->extra->GetByType<RE::ExtraUniqueID>() : nullptr;
+                auto name = NameFor(item, index);
+                std::replace_if(name.begin(), name.end(), [](char c) {
+                    return c == '\r' || c == '\n' || c == '\t';
+                }, ' ');
+                out << "WEAP form=" << std::hex << item.object->GetFormID()
+                    << " fingerprint=" << InstanceKeyForStack(item, index);
+                if (uid) {
+                    out << " base=" << uid->baseID << " uid=" << uid->uniqueID;
+                } else {
+                    out << " base=none uid=none";
+                }
+                out << std::dec << " stack=" << index << " count=" << stack->GetCount()
+                    << " equipped=" << stack->IsEquipped() << " name=" << name << '\n';
+            }
+        }
+        std::lock_guard lock(g_mutex);
+        for (const auto& row : g_favorites) {
+            out << "FAV form=" << std::hex << row.formID << " fingerprint=" << row.instanceKey
+                << std::dec << " order=" << row.id << " slot=" << row.hotkeySlot << '\n';
+        }
+        out << "END\n";
+    }
+
+    // Match Fusion's untagged AlchemyGlyph -> GlyphIcon / ClassArt order.
+    // This display-only classification must never affect the item's activation.
+    static std::string FusionAidKey(RE::TESBoundObject* object)
+    {
+        const auto* keywords=object->As<RE::BGSKeywordForm>();
+        const auto has=[&](const char* k) { return keywords && keywords->HasKeywordString(k); };
+        if (!has("ObjectTypeStimpak")) {
+            if (has("ObjectTypeAlcohol")) return "fhu:item.type.drink|fhg:glass";
+            if (has("ObjectTypeNukaCola") || has("ObjectTypeCaffeinated")) return "fhu:item.type.drink|fhg:bottle";
+            if (has("ObjectTypeWater")) return "fhu:item.type.drink|fhg:water";
+            if (has("ObjectTypeDrink")) return "fhu:item.type.drink|fhg:bottle";
+            if (has("FruitOrVegetable")) return "fhu:item.type.food|fhg:leaf";
+            if (has("ObjectTypeFood")) return "fhu:item.type.food|fhg:food";
+        }
+        return "fhu:item.type.stimpak|fhg:syringe";
+    }
+
+    std::vector<FavoriteSnapshotEntry> Snapshot(bool requestIcons)
+    {
+        std::lock_guard lock(g_mutex);
+        EnsureInitialized();
+        std::vector<FavoriteSnapshotEntry> result;
+        result.reserve(g_favorites.size());
+        const int iconMode = requestIcons ? ReadIconMode() : 1;
+        const bool useHud = iconMode == 2 && Fusion::HasHud();
+        std::size_t equippedCount = 0;
+        const bool debugTable = ReadLogLevel() >= static_cast<int>(LogLevel::Debug);
+        std::string trace;
+        if (debugTable) trace = "FAVORITES_TABLE rows=" + std::to_string(g_favorites.size());
+        for (const auto& stored : g_favorites) {
+            auto live = ResolveRecord(stored);
             FavoriteSnapshotEntry entry;
             entry.formID = stored.formID;
-            entry.instanceKey = stored.instanceKey;
+            entry.instanceKey = ActionID(stored);
             entry.hotkeySlot = stored.hotkeySlot;
-            entry.type = TypeFor(object);
-            entry.name = object->As<RE::TESFullName>() && object->As<RE::TESFullName>()->GetFullName() ?
-                object->As<RE::TESFullName>()->GetFullName() : "";
-            auto selected = FindInventoryStack(object, stored.instanceKey);
-            if (selected.item && selected.stack) {
-                entry.name = NameFor(*selected.item, selected.stackID);
-                entry.count = selected.stack->GetCount();
-                if (object->Is(RE::ENUM_FORM_ID::kWEAP) || object->Is(RE::ENUM_FORM_ID::kARMO)) {
-                    const auto currentKey = InstanceKeyForStack(*selected.item, selected.stackID);
-                    if (currentKey != 0 && stored.instanceKey != currentKey) {
-                        stored.instanceKey = currentKey;
-                        entry.instanceKey = currentKey;
-                        instanceKeysRepaired = true;
+            entry.type = stored.type;
+            entry.name = stored.name.empty() ? stored.plugin : stored.name;
+            entry.count = live.count;
+            entry.status = static_cast<std::uint32_t>(live.status);
+            entry.iconCategory = stored.category;
+            if (iconMode == 0 || (iconMode == 2 && !useHud)) {
+                auto icon = FISIconForName(entry.name);
+                if (icon.second.empty() && live.object)
+                    icon = FISIconForAutoTag(entry.name, AutoTagSectionForObject(live.object));
+                if (icon.second.empty() && live.object) icon = FISIconForObject(live.object);
+                entry.iconLibrary = std::move(icon.first);
+                entry.iconClass = std::move(icon.second);
+            }
+            entry.useCount = stored.uses;
+            if (live.status == Archive::Status::Ready) {
+                entry.equipped = ConfirmEquipped(live.selected);
+                if (iconMode == 2 && (useHud || entry.iconClass.empty()) && live.object && live.selected.stack &&
+                    (entry.type == "WEAP" || entry.type == "ARMO" || entry.type == "ALCH")) {
+                    entry.fusionKey = Fusion::Request(*live.object, live.selected.stack->extra.get());
+                    if (entry.type=="ALCH" && useHud && entry.fusionKey.empty()) {
+                        entry.fusionKey=FusionAidKey(live.object);
+                        entry.iconCategory=entry.fusionKey.starts_with("fhu:item.type.stimpak") ? "Medicine" : "FoodDrink";
                     }
                 }
+                if (entry.equipped) ++equippedCount;
             }
-            entry.iconCategory = FallbackIconCategory(object, entry.name);
-            auto fisIcon = FISIconForName(entry.name);
-            if (fisIcon.second.empty()) {
-                fisIcon = FISIconForAutoTag(entry.name, AutoTagSectionForObject(object));
-            }
-            if (fisIcon.second.empty()) {
-                fisIcon = FISIconForObject(object);
-            }
-            entry.iconLibrary = fisIcon.first;
-            entry.iconClass = fisIcon.second;
-            const auto iconSignature = entry.iconLibrary + "|" + entry.iconClass;
-            if (g_lastLoggedFisIcons[stored.formID] != iconSignature) {
-                g_lastLoggedFisIcons[stored.formID] = iconSignature;
-                Log("FIS_ICON form=" + std::to_string(stored.formID) +
-                    " library=" + (entry.iconLibrary.empty() ? "none" : entry.iconLibrary) +
-                    " class=" + (entry.iconClass.empty() ? "none" : entry.iconClass));
-            }
-            const bool uniqueFavoriteForForm = favoriteCounts[stored.formID] == 1;
-            entry.equipped = IsEquippedForIdentity(object, stored.instanceKey, uniqueFavoriteForForm);
-            const auto equipSignature = std::to_string(stored.instanceKey) + "|" +
-                (selected.stack ? std::to_string(selected.stackID) : "none") + "|" +
-                (entry.equipped ? "1" : "0");
-            if (g_lastLoggedEquipMatches[stored.formID] != equipSignature) {
-                g_lastLoggedEquipMatches[stored.formID] = equipSignature;
-                Log("EQUIP_MATCH form=" + std::to_string(stored.formID) +
-                    " key=" + std::to_string(stored.instanceKey) +
-                    " stack=" + (selected.stack ? std::to_string(selected.stackID) : "none") +
-                    " equipped=" + (entry.equipped ? "1" : "0") +
-                    " uniqueFallback=" + (uniqueFavoriteForForm ? "1" : "0"));
-            }
-            if (entry.equipped) {
-                ++equippedCount;
-            }
-            entry.useCount = g_useCounts[stored.formID];
+            if (debugTable) trace += " | id=" + std::to_string(stored.id) + " form=" + std::to_string(stored.formID) +
+                " slot=" + std::to_string(stored.hotkeySlot) + " count=" + std::to_string(entry.count) + " uses=" + std::to_string(entry.useCount) +
+                " status=" + std::to_string(entry.status);
             result.push_back(std::move(entry));
         }
-        if (instanceKeysRepaired) {
-            RebuildIndex();
-            Log("INSTANCE_KEYS repaired from current inventory stack");
-        }
+        if (debugTable) Log(trace);
         static std::size_t lastEquippedCount = static_cast<std::size_t>(-1);
         if (equippedCount != lastEquippedCount) {
             lastEquippedCount = equippedCount;
@@ -2362,123 +1906,145 @@ namespace Aozora::SWF
     {
         std::lock_guard lock(g_mutex);
         EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
-        MigrateLegacyMarkersUnlocked();
-        if (a_formID == 0) {
-            return false;
-        }
-        if (a_instanceKey == 0) {
-            a_instanceKey = PreferredInstanceKey(a_formID);
-        }
-        if ((a_instanceKey != 0 ? FindExact(a_formID, a_instanceKey) :
-            Find(a_formID, a_instanceKey))) {
-            EnsureCustomFavoriteMarker(FindInventoryStack(
-                RE::TESForm::GetFormByID<RE::TESBoundObject>(a_formID), a_instanceKey));
+        auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(a_formID);
+        if (!object || FindExact(a_formID, a_instanceKey) ||
+            !FindInventoryStack(object, a_instanceKey).stack) {
             return false;
         }
         if (a_hotkeySlot >= 12) {
             a_hotkeySlot = QUICKKEY_NONE;
         }
         g_index[{ a_formID, a_instanceKey }] = g_favorites.size();
-        g_favorites.push_back({ a_formID, a_instanceKey, a_hotkeySlot, g_nextAddOrder++ });
-        EnsureCustomFavoriteMarker(FindInventoryStack(
-            RE::TESForm::GetFormByID<RE::TESBoundObject>(a_formID), a_instanceKey));
-        ClearVanillaFavoritesUnlocked();
+        g_favorites.push_back({ a_formID, a_instanceKey, QUICKKEY_NONE, g_nextAddOrder++ });
+        InitializeRecord(g_favorites.back());
+        Archive::Bind(g_favorites, g_favorites.back(), a_hotkeySlot, false);
         return true;
     }
 
-    bool ToggleFavoriteForStack(std::uint32_t a_formID, std::uint32_t a_stackID)
+    // Same display name does not imply the same group. Keep stack and quantity for the UI.
+    std::vector<PipboyMarker> PipboyMarkers()
+    {
+        std::lock_guard lock(g_mutex);
+        std::vector<PipboyMarker> out;
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!player || !player->inventoryList || g_favorites.empty()) return out;
+        std::unordered_map<std::uint32_t, bool> wanted;
+        for (const auto& favorite : g_favorites) wanted.emplace(favorite.formID, true);
+        for (auto& item : player->inventoryList->data) {
+            if (!item.object || !wanted.contains(item.object->GetFormID())) continue;
+            const auto id = item.object->GetFormID();
+            std::unordered_map<std::string, unsigned> counts;
+            std::unordered_map<std::uint64_t, unsigned> signatures;
+            std::unordered_map<std::uint64_t, std::size_t> merged;
+            auto labelKey = [](const std::string& label, std::uint32_t count) {
+                return std::to_string(count) + "|" + label;
+            };
+            const auto start = out.size();
+            std::uint32_t index = 0;
+            for (auto* stack = item.stackData.get(); stack; stack = stack->nextStack.get(), ++index) {
+                if (stack->GetCount() <= 0) continue;
+                auto name = NameFor(item, index);
+                if (name.empty()) continue;
+                const auto count = static_cast<std::uint32_t>(stack->GetCount());
+                ++counts[labelKey(name, count)];
+                const auto key = InstanceKeyForStack(item, index);
+                ++signatures[key];
+                if (const auto* record = FindExact(id, key)) {
+                    if (groupedIDs.contains(record->id)) {
+                        const auto [pos, first] = merged.emplace(key, out.size());
+                        if (!first) {
+                            auto& group = out[pos->second];
+                            group.count += count;
+                            ++counts[labelKey(name, group.count)];
+                            continue;
+                        }
+                    }
+                    out.push_back({id, std::move(name), record->hotkeySlot, index, count, false, key});
+                }
+            }
+            for (auto i = start; i < out.size(); ++i) {
+                out[i].uniqueLabelCount = counts.at(labelKey(out[i].label, out[i].count)) == 1;
+            }
+            out.erase(std::remove_if(out.begin() + start, out.end(), [&](const auto& row) {
+                return row.signature && signatures.at(row.signature) != 1 && !merged.contains(row.signature);
+            }), out.end());
+        }
+        return out;
+    }
+
+    bool ApplyPipboySelection(const PipboyChoice& choice, std::uint32_t slot)
     {
         std::lock_guard lock(g_mutex);
         EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
-        MigrateLegacyMarkersUnlocked();
-        if (a_stackID == 0xFFFFFFFFu) {
-            if (HasMoreThanOneStack(a_formID)) {
-                Log("direct Pip-Boy favorite skipped: stack identity unavailable for split inventory form=" +
-                    std::to_string(a_formID));
-                return false;
-            }
-            a_stackID = 0;
-        }
+        const auto a_formID = choice.form;
         auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(a_formID);
-        if (!object) {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        if (!object || !player || !player->inventoryList) return false;
+        const bool weapon = object->Is(RE::ENUM_FORM_ID::kWEAP);
+        if (!weapon && !object->Is(RE::ENUM_FORM_ID::kARMO) && !object->Is(RE::ENUM_FORM_ID::kALCH))
             return false;
+        std::vector<Selection::Stack> live;
+        {
+            const RE::BSAutoReadLock guard(player->inventoryList->rwLock);
+            for (auto& item : player->inventoryList->data) {
+                if (item.object != object) continue;
+                std::uint32_t index = 0;
+                for (auto* p = item.stackData.get(); p; p = p->nextStack.get(), ++index) {
+                    if (p->GetCount() <= 0) continue;
+                    live.push_back({index, static_cast<std::uint32_t>(p->GetCount()),
+                        InstanceKeyForStack(item,index), NameFor(item,index), p->IsEquipped()});
+                }
+            }
         }
-        const auto selected = FindStackByID(a_formID, a_stackID);
-        if (!selected.item || !selected.stack) {
-            Log("direct Pip-Boy favorite skipped: selected stack missing form=" +
-                std::to_string(a_formID) + " stack=" + std::to_string(a_stackID));
-            return false;
+        const bool equipment = weapon || object->Is(RE::ENUM_FORM_ID::kARMO);
+        const auto pick = Selection::Resolve(live, choice.indices, choice.label, choice.count,
+            equipment, choice.nativeRow);
+        Log("ROW_CHECK reason=" + std::string(pick.reason) + " form=" + std::to_string(a_formID) +
+            " count=" + std::to_string(pick.count) + " live=" + std::to_string(live.size()) +
+            " native=" + std::to_string(choice.nativeRow) + " group=" + std::to_string(pick.group));
+        if (!pick || choice.indices.size() != 1 || choice.count > 1) {
+            for (const auto& candidate : live) {
+                Log("ROW_STACK index=" + std::to_string(candidate.index) +
+                    " count=" + std::to_string(candidate.count) + " equipped=" + std::to_string(candidate.equipped) +
+                    " signature=" + std::to_string(candidate.key) + " name=" + candidate.name);
+            }
         }
-        const auto instanceKey = InstanceKeyForStack(*selected.item, a_stackID);
-        if (auto* existing = FindFavoriteForSelectedStack(a_formID, instanceKey, selected)) {
-            g_favorites.erase(std::remove_if(g_favorites.begin(), g_favorites.end(),
-                [&](const StoredFavorite& a_entry) {
-                    return a_entry.formID == existing->formID &&
-                        a_entry.instanceKey == existing->instanceKey;
-                }), g_favorites.end());
+        if (!pick) return false;
+        const auto instanceKey = pick.key;
+        auto* target = FindExact(a_formID, instanceKey);
+        if (slot == QUICKKEY_NONE && target) {
+            groupedIDs.erase(target->id);
+            Log("PIP_STORE removed=1");
+            g_favorites.erase(g_favorites.begin() + (target - g_favorites.data()));
             RebuildIndex();
-            ClearCustomFavoriteMarker(selected);
-            ClearVanillaFavoritesUnlocked();
-            QueueDirectPipboyRefresh(a_formID);
-            Log("direct Pip-Boy favorite removed form=" + std::to_string(a_formID) +
-                " stack=" + std::to_string(a_stackID));
             return true;
         }
-        if (!EnsureCustomFavoriteMarker(selected)) {
-            Log("direct Pip-Boy favorite skipped: marker allocation failed form=" +
-                std::to_string(a_formID) + " stack=" + std::to_string(a_stackID));
-            return false;
+        if (slot != QUICKKEY_NONE && slot >= 12) return false;
+        if (!target) {
+            g_index[{ a_formID, instanceKey }] = g_favorites.size();
+            g_favorites.push_back({ a_formID, instanceKey, QUICKKEY_NONE, g_nextAddOrder++ });
+            target = &g_favorites.back();
+            if (pick.group) groupedIDs.insert(target->id);
+            InitializeRecord(*target);
+        } else if (pick.group) {
+            groupedIDs.insert(target->id);
         }
-        g_index[{ a_formID, instanceKey }] = g_favorites.size();
-        g_favorites.push_back({ a_formID, instanceKey, QUICKKEY_NONE, g_nextAddOrder++ });
-        ClearVanillaFavoritesUnlocked();
-        QueueDirectPipboyRefresh(a_formID);
-        Log("direct Pip-Boy favorite added form=" + std::to_string(a_formID) +
-            " stack=" + std::to_string(a_stackID));
+        Archive::Bind(g_favorites, *target, slot, false);
+        Log("PIP_STORE saved=1 total=" + std::to_string(g_favorites.size()));
         return true;
-    }
-
-    bool ToggleFavoriteForPipboyIndex(std::uint32_t a_selectedIndex)
-    {
-        const auto selected = ResolvePipboyFavoriteSelection(a_selectedIndex);
-        if (!selected.item || !selected.stack || !selected.item->object) {
-            return false;
-        }
-        const auto formID = selected.item->object->GetFormID();
-        const auto instanceKey = InstanceKeyForStack(*selected.item, selected.stackID);
-        const bool wasFavorite = FindFavoriteForSelectedStack(
-            formID, instanceKey, selected) != nullptr;
-        Log("PIPBOY_NATIVE_INPUT selection form=" + std::to_string(formID) +
-            " instance=" + std::to_string(instanceKey) +
-            " action=" + (wasFavorite ? "remove" : "add"));
-        const bool handled = ToggleFavoriteForStack(formID, selected.stackID);
-        Log("PIPBOY_NATIVE_INPUT action-result=" +
-            std::to_string(handled ? 1 : 0));
-        return handled;
     }
 
     bool RemoveFavorite(std::uint32_t a_formID, std::uint64_t a_instanceKey)
     {
         std::lock_guard lock(g_mutex);
         EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
-        MigrateLegacyMarkersUnlocked();
-        auto* target = a_instanceKey != 0 ? FindExact(a_formID, a_instanceKey) :
-            Find(a_formID, a_instanceKey);
+        auto* target = FindRecord(a_formID, a_instanceKey);
         if (!target) {
             return false;
         }
-        const auto targetFormID = target->formID;
-        const auto targetInstanceKey = target->instanceKey;
-        g_favorites.erase(std::remove_if(g_favorites.begin(), g_favorites.end(),
-            [&](const StoredFavorite& a_entry) {
-                return a_entry.formID == targetFormID &&
-                    (a_instanceKey == 0 || a_entry.instanceKey == targetInstanceKey);
-            }), g_favorites.end());
+        groupedIDs.erase(target->id);
+        g_favorites.erase(g_favorites.begin() + (target - g_favorites.data()));
         RebuildIndex();
-        ClearVanillaFavoritesUnlocked();
         return true;
     }
 
@@ -2486,29 +2052,14 @@ namespace Aozora::SWF
     {
         std::lock_guard lock(g_mutex);
         EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
-        MigrateLegacyMarkersUnlocked();
         if (a_hotkeySlot >= 12) {
             return false;
         }
-        auto* target = a_instanceKey != 0 ? FindExact(a_formID, a_instanceKey) :
-            Find(a_formID, a_instanceKey);
+        auto* target = FindRecord(a_formID, a_instanceKey);
         if (!target) {
             return false;
         }
-        // Pressing the same number key on the same selected item toggles its
-        // assignment off. Capture this before clearing the slot from every
-        // other entry; otherwise the clear pass would erase the evidence and
-        // immediately assign the key again.
-        const bool removeExisting = target->hotkeySlot == a_hotkeySlot;
-        for (auto& entry : g_favorites) {
-            if (entry.hotkeySlot == a_hotkeySlot) {
-                entry.hotkeySlot = QUICKKEY_NONE;
-            }
-        }
-        if (!removeExisting) {
-            target->hotkeySlot = a_hotkeySlot;
-        }
+        Archive::Bind(g_favorites, *target, a_hotkeySlot, true);
         return true;
     }
 
@@ -2519,23 +2070,19 @@ namespace Aozora::SWF
     {
         std::lock_guard lock(g_mutex);
         EnsureInitialized();
-        UpgradeLegacyInstanceKeysUnlocked();
-        MigrateLegacyMarkersUnlocked();
-        auto* stored = a_instanceKey != 0 ? FindExact(a_formID, a_instanceKey) :
-            Find(a_formID, a_instanceKey);
-        auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(a_formID);
-        if (!stored || !object) {
+        auto* stored = FindRecord(a_formID, a_instanceKey);
+        if (!stored) return false;
+        const auto live = ResolveRecord(*stored);
+        if (live.status != Archive::Status::Ready) {
+            NotifyUnavailable(live.status);
+            Log("UNAVAILABLE id=" + std::to_string(stored->id) + " status=" +
+                std::to_string(static_cast<unsigned>(live.status)) + " source=" + std::string(a_source));
             return false;
         }
-        auto selected = FindInventoryStack(object, stored->instanceKey);
+        auto* object = live.object;
+        const auto selected = live.selected;
         auto* player = RE::PlayerCharacter::GetSingleton();
-        if (!player || !selected.item || !selected.stack) {
-            Log("FAVORITE_ACTION source=" + std::string(a_source) +
-                " form=" + std::to_string(a_formID) +
-                " action=Unsupported accepted=0 reason=inventory-stack-missing");
-            return false;
-        }
-
+        if (!player) return false;
         const auto inventoryCount = InventoryCountForForm(object);
         const bool isEquipment = object->Is(RE::ENUM_FORM_ID::kWEAP) ||
             object->Is(RE::ENUM_FORM_ID::kARMO);
@@ -2617,6 +2164,8 @@ namespace Aozora::SWF
             auto* equipManager = RE::ActorEquipManager::GetSingleton();
             bool rawResult = false;
             if (equipManager) {
+                ObserveUse(a_formID, inventoryCount);
+                pendingUses[a_formID].submit(ActionID(*stored), inventoryCount, GetTickCount64());
                 RE::BGSObjectInstance instance(object, selected.item->GetInstanceData(selected.stackID));
                 Log("ALCH_EQUIP_OBJECT_BEGIN formID=" + std::to_string(a_formID) +
                     " stackID=" + std::to_string(selected.stackID) +
@@ -2635,29 +2184,13 @@ namespace Aozora::SWF
                     " result=0 reason=equip-manager-missing");
             }
 
-            // EquipObject normally owns the complete native ALCH use path and
-            // calls DrinkPotion internally. Only fall back when it rejected
-            // the request and the inventory count is still unchanged, so a
-            // delayed successful native consume cannot be double-applied.
-            if (!rawResult && InventoryCountForForm(object) >= inventoryCount) {
-                Log("WARNING ALCH_ACTION_FALLBACK formID=" + std::to_string(a_formID) +
-                    " reason=equip-object-failed fallbackMethod=Actor::DrinkPotion");
-                const bool previousAlchemyContext = g_aozoraAlchemyCall;
-                g_aozoraAlchemyCall = true;
-                rawResult = player->DrinkPotion(alchemy, selected.stackID);
-                g_aozoraAlchemyCall = previousAlchemyContext;
-            } else if (!rawResult) {
-                Log("ALCH_ACTION_FALLBACK skipped formID=" + std::to_string(a_formID) +
-                    " reason=consume-already-observed");
-                rawResult = true;
-            }
+            // Animated item mods may defer consumption after rejecting the native use.
+            // Observe quantity separately. Never submit a second DrinkPotion request.
             Log("FAVORITE_ACTION accepted=" + std::to_string(rawResult ? 1 : 0) +
                 " form=" + std::to_string(a_formID) +
                 " action=ConsumeAlchemy rawResult=" + std::to_string(rawResult ? 1 : 0));
-            if (rawResult) {
-                PlayFavoriteActionFeedback("ConsumeAlchemy");
-            }
-            CompleteAlchemyAction(a_formID, stored->instanceKey, inventoryCount, rawResult, 0);
+            if (equipManager && player->inventoryList) ObserveUse(a_formID, InventoryCountForForm(object));
+            ScheduleUsePoll();
             return rawResult;
         }
 
@@ -2698,122 +2231,79 @@ namespace Aozora::SWF
             for (const auto& entry : g_favorites) {
                 if (entry.hotkeySlot == a_hotkeySlot) {
                     formID = entry.formID;
-                    instanceKey = entry.instanceKey;
+                    instanceKey = ActionID(entry);
                     break;
                 }
             }
         }
-        return formID != 0 && ExecuteFavoriteAction(formID, instanceKey, "hotkey");
+        return instanceKey != 0 && ExecuteFavoriteAction(formID, instanceKey, "hotkey");
     }
 
-    void Save(const F4SE::SerializationInterface* a_interface)
+    void Save(const F4SE::SerializationInterface* io)
     {
-        if (!a_interface) {
+        if (!io) return;
+        std::lock_guard lock(g_mutex);
+        if (!pendingUses.empty()) SamplePendingUses();
+        // Supplemental metadata precedes AF12; its absence leaves strict singleton semantics.
+        if (!groupedIDs.empty()) {
+            const std::vector<std::uint32_t> ids(groupedIDs.begin(), groupedIDs.end());
+            if (!io->WriteRecord(GROUP_RECORD, 1, ids.data(),
+                    static_cast<std::uint32_t>(ids.size() * sizeof(std::uint32_t))))
+                Log("GROUP_SAVE failed");
+        }
+        Archive::Buffer bytes;
+        if (!Archive::Encode(g_favorites, g_nextAddOrder, bytes) ||
+            !io->WriteRecord(FAVORITES_RECORD, Archive::version, bytes.data(), static_cast<std::uint32_t>(bytes.size()))) {
+            Log("STORE12 failed to save favorites");
             return;
         }
-        std::lock_guard lock(g_mutex);
-        EnsureInitialized();
-        if (a_interface->OpenRecord(USAGE_RECORD, USAGE_RECORD_VERSION)) {
-            const auto count = static_cast<std::uint32_t>(g_useCounts.size());
-            a_interface->WriteRecordData(count);
-            for (const auto& [formID, useCount] : g_useCounts) {
-                a_interface->WriteRecordData(formID);
-                a_interface->WriteRecordData(useCount);
-            }
-        }
-        if (a_interface->OpenRecord(FAVORITES_V2_RECORD, FAVORITES_V2_RECORD_VERSION)) {
-            const auto count = static_cast<std::uint32_t>(g_favorites.size());
-            a_interface->WriteRecordData(count);
-            for (const auto& favorite : g_favorites) {
-                a_interface->WriteRecordData(favorite.formID);
-                a_interface->WriteRecordData(favorite.instanceKey);
-                a_interface->WriteRecordData(favorite.hotkeySlot);
-                a_interface->WriteRecordData(favorite.addOrder);
-            }
-        }
+        Log("STORE12 saved rows=" + std::to_string(g_favorites.size()));
     }
 
-    void Load(const F4SE::SerializationInterface* a_interface)
+    void Load(const F4SE::SerializationInterface* io)
     {
         std::lock_guard lock(g_mutex);
-        g_useCounts.clear();
-        g_favorites.clear();
-        g_index.clear();
-        g_nextAddOrder = 1;
-        g_initialized = false;
-        g_legacyMarkerMigrationAttempted = false;
-        Log("load callback begin");
-        if (!a_interface) {
-            Log("load callback missing serialization interface");
+        ResetStore();
+        if (!io) return;
+        std::uint32_t type{}, version{}, length{};
+        std::unordered_set<std::uint32_t> groups;
+        while (io->GetNextRecordInfo(type, version, length)) {
+            if (type == GROUP_RECORD && version == 1 && length && length <= Archive::maxBytes / 9 &&
+                length % sizeof(std::uint32_t) == 0) {
+                std::vector<std::uint32_t> ids(length / sizeof(std::uint32_t));
+                if (io->ReadRecordData(ids.data(), length) == length) groups.insert(ids.begin(), ids.end());
+                continue;
+            }
+            // 1.0.x and Test 1-11 used different record types. No import.
+            if (type != FAVORITES_RECORD) continue;
+            if (version != Archive::version || length < 8 || length > Archive::maxBytes) {
+                Log("STORE12 rejected version or length");
+                continue;
+            }
+            Archive::Buffer bytes(length);
+            if (io->ReadRecordData(bytes.data(), length) != length ||
+                !Archive::Decode(bytes, g_nextAddOrder, g_favorites)) {
+                Log("STORE12 rejected damaged record");
+                continue;
+            }
+            unsigned missing = 0;
+            for (auto& row : g_favorites) {
+                if ((row.type == "WEAP" || row.type == "ARMO") && groups.contains(row.id)) groupedIDs.insert(row.id);
+                row.formID = RestoreForm(row, io);
+                if (row.formID && row.plugin.empty()) row.local = row.formID;
+                if (!row.formID) ++missing;
+            }
+            RebuildIndex();
+            Log("STORE12 loaded rows=" + std::to_string(g_favorites.size()) +
+                " missing=" + std::to_string(missing));
             return;
         }
-        std::uint32_t type = 0;
-        std::uint32_t version = 0;
-        std::uint32_t length = 0;
-        while (a_interface->GetNextRecordInfo(type, version, length)) {
-            if (type == USAGE_RECORD && version == USAGE_RECORD_VERSION) {
-                std::uint32_t count = 0;
-                if (a_interface->ReadRecordData(count) != sizeof(count)) {
-                    continue;
-                }
-                Log("loaded usage record count=" + std::to_string(count));
-                for (std::uint32_t i = 0; i < count; ++i) {
-                    std::uint32_t oldFormID = 0;
-                    std::uint32_t useCount = 0;
-                    if (a_interface->ReadRecordData(oldFormID) != sizeof(oldFormID) ||
-                        a_interface->ReadRecordData(useCount) != sizeof(useCount)) {
-                        break;
-                    }
-                    if (auto resolved = a_interface->ResolveFormID(oldFormID); resolved) {
-                        g_useCounts[*resolved] = useCount;
-                    }
-                }
-                continue;
-            }
-            if (type == FAVORITES_V2_RECORD && (version == 1 || version == FAVORITES_V2_RECORD_VERSION)) {
-                std::uint32_t count = 0;
-                if (a_interface->ReadRecordData(count) != sizeof(count)) {
-                    continue;
-                }
-                g_initialized = true;
-                Log("loaded favorites record version=" + std::to_string(version) +
-                    " count=" + std::to_string(count));
-                for (std::uint32_t i = 0; i < count; ++i) {
-                    std::uint32_t oldFormID = 0;
-                    StoredFavorite favorite;
-                    if (a_interface->ReadRecordData(oldFormID) != sizeof(oldFormID) ||
-                        (version >= 2 && a_interface->ReadRecordData(favorite.instanceKey) != sizeof(favorite.instanceKey)) ||
-                        a_interface->ReadRecordData(favorite.hotkeySlot) != sizeof(favorite.hotkeySlot) ||
-                        a_interface->ReadRecordData(favorite.addOrder) != sizeof(favorite.addOrder)) {
-                        break;
-                    }
-                    if (auto resolved = a_interface->ResolveFormID(oldFormID); resolved) {
-                        favorite.formID = *resolved;
-                        if (favorite.hotkeySlot >= 12) {
-                            favorite.hotkeySlot = QUICKKEY_NONE;
-                        }
-                        g_favorites.push_back(favorite);
-                    }
-                }
-                continue;
-            }
-            if (length) {
-                std::vector<std::byte> ignored(length);
-                a_interface->ReadRecordData(ignored.data(), length);
-            }
-        }
-        RebuildIndex();
-        Log("load callback complete favorites=" + std::to_string(g_favorites.size()));
+        Log("STORE12 no compatible table; starting empty");
     }
 
     void Revert(const F4SE::SerializationInterface*)
     {
         std::lock_guard lock(g_mutex);
-        g_useCounts.clear();
-        g_favorites.clear();
-        g_index.clear();
-        g_nextAddOrder = 1;
-        g_initialized = false;
-        g_legacyMarkerMigrationAttempted = false;
+        ResetStore();
     }
 }

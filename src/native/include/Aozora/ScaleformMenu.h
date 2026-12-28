@@ -8,14 +8,10 @@
 #include "RE/G/GameMenuBase.h"
 #include "RE/S/SWFToCodeFunctionHandler.h"
 #include "Aozora/FavoriteStore.h"
+#include "Aozora/StickNavigation.h"
 
 namespace Aozora::SWF
 {
-    // Resolve the row selected by the real Pip-Boy inventory to the exact
-    // inventory identity for the existing Q/legacy bridge.
-    bool ResolvePipboySelectionByIndex(std::uint32_t a_selectedIndex,
-        std::uint32_t& a_formID, std::uint32_t& a_stackID);
-
     class FavoritesMenu final : public RE::GameMenuBase
     {
     public:
@@ -36,6 +32,7 @@ namespace Aozora::SWF
         void OnRemovedFromMenuStack() override;
         bool ShouldHandleEvent(const RE::InputEvent* a_event) override;
         void OnButtonEvent(const RE::ButtonEvent* a_event) override;
+        void AdvanceMovie(float delta, std::uint64_t time) override;
         void OnThumbstickEvent(const RE::ThumbstickEvent* a_event) override;
 
         void PushSnapshot();
@@ -88,6 +85,9 @@ namespace Aozora::SWF
         float previousTimeMultiplier_{ 1.0F };
         bool previousFreezeTime_{ false };
         std::vector<FavoriteSnapshotEntry> entries_;
+        void PollFusionIcons();
+        std::vector<std::size_t> fusionPending_;
+        std::uint64_t fusionRevision_{}, fusionPoll_{}, fusionDeadline_{};
         std::uint32_t categoryIndex_{ 0 };
         std::uint32_t selectedIndex_{ 0 };
         std::uint64_t sessionID_{ 0 };
@@ -95,6 +95,7 @@ namespace Aozora::SWF
         std::uint64_t lastEntryHash_{ 0 };
         std::uint32_t lastCategory_{ 0 };
         std::uint32_t lastSelected_{ 0 };
+        StickNavigation stickNavigation_;
         // 0=none, 1=keyboard, 2=gamepad, 3=mouse. The AS3 layer uses this
         // to prevent a synthetic MOUSE_OVER from stealing a keyboard/stick
         // selection immediately after a snapshot rebuild.

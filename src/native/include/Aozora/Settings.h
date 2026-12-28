@@ -194,6 +194,7 @@ namespace Aozora::SWF
     int ReadAllSortMode();
     int ReadIconMode();
     bool ReadShowItemInnerName();
+    bool ReadShowUpdateNotifications();
     bool ReadMascotEnabled();
     ThemeSettings ReadThemeSettings();
     LayoutSettings ReadLayoutSettings();

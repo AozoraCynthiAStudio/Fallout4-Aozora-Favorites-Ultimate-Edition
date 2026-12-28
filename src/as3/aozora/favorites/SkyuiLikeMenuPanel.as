@@ -143,7 +143,7 @@ package aozora.favorites
         {
             if (BGSCodeObj && BGSCodeObj.Initialize is Function)
                 BGSCodeObj.Initialize();
-            loadIconLibrary();
+            // Request optional icon libraries only when a row has a resolved class.
             findF4SECodeObject();
         }
 
@@ -777,11 +777,16 @@ package aozora.favorites
 
             var rawName:String = item && item.name ? String(item.name) : "";
             var type:String = item && item.type ? String(item.type) : "OTHER";
-            var iconLibrary:String = item && item.iconLibrary ? String(item.iconLibrary) : "";
-            var iconClass:String = item && item.iconClass ? String(item.iconClass) : "";
             var iconCategory:String = item && item.fallbackIconType ? String(item.fallbackIconType) :
                 (item && item.iconCategory ? String(item.iconCategory) : "");
-            var icon:Sprite = makeItemIcon(type, rawName, iconLibrary, iconClass, iconCategory);
+            var icon:Sprite = new Sprite();
+            icon.mouseEnabled = icon.mouseChildren = false;
+            if (!item || !item.fusionRuns || !drawFusion(icon, String(item.fusionRuns))) {
+                var libraryIcon:Sprite = null;
+                if (iconMode != 1 && item && item.iconClass)
+                    libraryIcon = makeFallUIIcon(rawName,type,String(item.iconLibrary || ""),String(item.iconClass));
+                icon.addChild(libraryIcon ? libraryIcon : FallbackIconFactory.create(type, iconCategory));
+            }
             icon.name = "itemIcon";
             icon.x = rowIconX;
             icon.y = rowIconY;
@@ -827,6 +832,7 @@ package aozora.favorites
             // avoids creating a composite "$KEY" value that the Scaleform
             // translator cannot resolve at runtime.
             var quantityLabel:String = count > 999 ? "x999+" : "x" + displayCount;
+            if (item && int(item.status) >= 3) quantityLabel = "?";
             var quantity:TextField = makeText(quantityLabel,
                 numberValue(layout, "rowQuantityX", 257.0), numberValue(layout, "rowQuantityY", 8.0) + rowTextBlockY,
                 numberValue(layout, "rowQuantityFontSize", 15.5), themeColor(0.92), false);
@@ -883,16 +889,18 @@ package aozora.favorites
 
                 // Focus is represented by the amber frame only. Keep the
                 // equipped cyan state visible while the row is selected.
-                setTextColor(nameFieldForRow(row), equipped ? equippedColor : themeColor(0.92));
+                var inactive:Boolean = rowItem && int(rowItem.status) > 0;
+                var muted:uint = active ? 0xC7C7C7 : 0x959595;
+                setTextColor(nameFieldForRow(row), inactive ? muted : (equipped ? equippedColor : themeColor(0.92)));
                 var selectedItem:Object = index >= 0 && index < visibleItems.length ? visibleItems[index] : null;
                 var hasHotkey:Boolean = selectedItem && selectedItem.hotkey is Number && int(selectedItem.hotkey) >= 0;
                 setTextColor(row.getChildByName("hotkeyField") as TextField,
                     equipped ? equippedColor :
                         (hasHotkey ? themeColor(0.92) : themeColor(0.50)));
                 setTextColor(row.getChildByName("quantityField") as TextField,
-                    equipped ? equippedColor : themeColor(0.92));
+                    inactive ? muted : (equipped ? equippedColor : themeColor(0.92)));
                 setIconColor(row.getChildByName("itemIcon") as Sprite,
-                    equipped ? equippedColor : themeColor(1.0));
+                    inactive ? muted : (equipped ? equippedColor : themeColor(1.0)));
                 var hotkeyBox:Shape = row.getChildByName("hotkeyBox") as Shape;
                 var hotkeyScale:Number = numberValue(layout, "rowHotkeyScale", 1.0);
                 var hotkeyWidth:Number = numberValue(layout, "rowHotkeyWidth", 30.0) * hotkeyScale;
@@ -920,6 +928,7 @@ package aozora.favorites
                 if (type == "WEAP" || type == "ARMO")
                     label = Boolean(item.equipped) ? "$AOZORA_ACTION_UNEQUIP" : "$AOZORA_ACTION_EQUIP";
             }
+            if (item && int(item.status) > 0) label = "$AOZORA_ACTION_CHECK";
             labelField.text = label;
         }
 
@@ -1510,17 +1519,61 @@ package aozora.favorites
                 BGSCodeObj.ActivateFavorite(item.formID, item.instanceKey);
         }
 
-        private function makeItemIcon(type:String, rawName:String, iconLibrary:String = "",
-            iconClass:String = "", iconCategory:String = ""):Sprite
+        // Keep the existing row, its tint and hover state. Offscreen items draw on scroll.
+        public function ApplyFusionIcon(index:int, data:String):void
         {
-            if (iconMode == 1)
-                return FallbackIconFactory.create(type, iconCategory);
-            var fis:Sprite = makeFallUIIcon(rawName, type, iconLibrary, iconClass);
-            if (fis)
-                return fis;
-            // Aozora Basic Icon is the guaranteed local fallback. FIS is
-            // preferred when it resolves, but never required for a usable UI.
-            return FallbackIconFactory.create(type, iconCategory);
+            if (index < 0 || index >= items.length || !data) return;
+            var item:Object = items[index];
+            item.fusionRuns = data;
+            var visibleIndex:int = visibleItems.indexOf(item);
+            if (visibleIndex < 0 || !rowLayer) return;
+            var row:Sprite = rowLayer.getChildByName("favoriteRow_" + visibleIndex) as Sprite;
+            if (row) drawFusion(row.getChildByName("itemIcon") as Sprite, data);
+        }
+
+        private function drawFusion(holder:Sprite, data:String):Boolean
+        {
+            if (!holder || !data || data.length>180000) return false;
+            var art:Shape = new Shape();
+            var g:Graphics = art.graphics;
+            var previous:int=0, points:int=0, startX:int=0, startY:int=0;
+            var i:int=0;
+            while (i<data.length) {
+                var command:int=data.charCodeAt(i++);
+                if (command==125 || command==126) {
+                    if (points) {
+                        if (points<3) return false;
+                        g.lineTo(startX,startY);
+                        points=0;
+                    }
+                    if (command==125) {
+                        if (i>=data.length) return false;
+                        var level:int=data.charCodeAt(i++)-33;
+                        if (level<=previous || level>8) return false;
+                        if (previous) g.endFill();
+                        g.beginFill(0xffffff,(level-previous)/(8-previous));
+                        previous=level;
+                    }
+                    continue;
+                }
+                if (!previous || i>=data.length) return false;
+                var x:int=command-33, y:int=data.charCodeAt(i++)-33;
+                if (x<0 || y<0 || x>64 || y>64) return false;
+                if (points==0) {
+                    startX=x; startY=y;
+                    g.moveTo(x,y);
+                } else g.lineTo(x,y);
+                ++points;
+            }
+            if (points<3) return false;
+            g.lineTo(startX,startY);
+            g.endFill();
+            // Center a 22-unit silhouette on the existing 16-unit icon slot.
+            art.scaleX = art.scaleY = 22.0/64;
+            art.x = art.y = -3;
+            while (holder.numChildren) holder.removeChildAt(0);
+            holder.addChild(art);
+            return true;
         }
 
         private function makeFallUIIcon(rawName:String, type:String, nativeIconLibrary:String = "", nativeIconClass:String = ""):Sprite

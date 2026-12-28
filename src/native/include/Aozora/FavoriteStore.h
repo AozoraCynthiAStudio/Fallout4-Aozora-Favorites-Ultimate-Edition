@@ -16,28 +16,44 @@ namespace Aozora::SWF
         std::string name;
         std::string type;
         std::uint32_t count{ 0 };
+        std::uint32_t status{ 0 };
         bool equipped{ false };
         std::string iconLibrary;
         std::string iconClass;
+        std::string fusionKey;
         std::string iconCategory;
         std::uint32_t useCount{ 0 };
     };
 
+    void QueueWorkshopBoundary(bool opening);
+    void NotifyPipboyAction(bool applied, bool hotkey);
     void InitializeStore();
     void RefreshStore();
-    std::vector<FavoriteSnapshotEntry> Snapshot();
-    void RegisterFavoriteChangeSink();
-    void ClearVanillaFavorites();
+    std::vector<FavoriteSnapshotEntry> Snapshot(bool requestIcons = false);
+    void CaptureWeaponIdentity();
+    struct PipboyMarker {
+        std::uint32_t formID;
+        std::string label;
+        std::uint32_t slot;
+        std::uint32_t stackIndex;
+        std::uint32_t count;
+        bool uniqueLabelCount;
+        std::uint64_t signature;
+    };
+    std::vector<PipboyMarker> PipboyMarkers();
     void InstallAlchemyActionTraceHook();
     void InstallAlchemyEquipTraceHook();
 
     bool AddFavorite(std::uint32_t a_formID, std::uint64_t a_instanceKey = 0,
         std::uint32_t a_hotkeySlot = 0xFFFFFFFFu);
-    // Pip-Boy Q/legacy bridge. The stack index is resolved before the
-    // instance key is calculated so same-form, differently-modded weapons
-    // remain distinct and never fall back to the first stack.
-    bool ToggleFavoriteForStack(std::uint32_t a_formID, std::uint32_t a_stackID);
-    bool ToggleFavoriteForPipboyIndex(std::uint32_t a_selectedIndex);
+    struct PipboyChoice {
+        std::uint32_t form{};
+        std::uint32_t count{};
+        std::string label;
+        std::vector<std::uint32_t> indices;
+        bool nativeRow{};
+    };
+    bool ApplyPipboySelection(const PipboyChoice& choice, std::uint32_t slot);
     bool RemoveFavorite(std::uint32_t a_formID, std::uint64_t a_instanceKey = 0);
     bool AssignHotkey(std::uint32_t a_formID, std::uint64_t a_instanceKey,
         std::uint32_t a_hotkeySlot);
